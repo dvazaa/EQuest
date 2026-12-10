@@ -421,84 +421,27 @@ async function handleFinishCorrection() {
   }
 }
 
-async function handlePerbaikiJawaban() {
+function stripLeadingQuestionNumber(text = '') {
+  return String(text || '')
+    .replace(/^\s*(?:(?:soal|nomor|no\.?)\s*)?\d{1,3}\s*[\.\)\-:]\s+/i, '')
+    .trim()
+}
+
+function handlePerbaikiJawaban() {
   if (isFinalized.value || isKeyRevealed.value || remainingAttempts.value <= 0) return
-  if (isRetryingAi.value || isFinalizing.value || isRevealingKey.value) return
+  if (isFinalizing.value || isRevealingKey.value) return
   actionError.value = ''
 
-  if (!isEditing.value) {
-    syncCorrectionInputsFromQuestions(questions.value)
-    isEditing.value = true
-    return
-  }
-
-  // Kumpulkan HANYA jawaban perbaikan untuk soal yang masih salah
-  const correctionsPayload = {}
-  questions.value.forEach((q) => {
-    if (!q.isCorrect && correctionInputs.value[q.id] !== undefined) {
-      const trimmed = String(correctionInputs.value[q.id]).trim()
-      if (trimmed) {
-        correctionsPayload[q.id] = trimmed
-      }
-    }
+  // Arahkan pengguna kembali ke halaman Upload Jawaban untuk mengunggah file jawaban revisi
+  // dengan identitas tugas & sesi evaluasi yang sama.
+  const resolvedTaskId = task.value?.id ?? taskId
+  router.push({
+    path: '/answer-upload',
+    query: {
+      taskId: resolvedTaskId,
+      mode: 'retry',
+    },
   })
-
-  if (Object.keys(correctionsPayload).length === 0) {
-    actionError.value = 'Tuliskan jawaban perbaikan minimal pada satu soal yang masih salah.'
-    return
-  }
-
-  isRetryingAi.value = true
-  try {
-    const res = await fetch(
-      `${API_BASE_URL}/api/tasks/${encodeURIComponent(String(taskId))}/retry`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...getAuthHeaders(),
-        },
-        body: JSON.stringify({ corrections: correctionsPayload }),
-      }
-    )
-    const payload = await res.json().catch(() => ({}))
-    if (!res.ok || !payload?.success) {
-      actionError.value =
-        payload?.message || 'Gagal memeriksa ulang jawaban perbaikan dengan AI. Silakan coba lagi.'
-      return
-    }
-
-    if (Array.isArray(payload.questions) && payload.questions.length > 0) {
-      questions.value = JSON.parse(JSON.stringify(payload.questions))
-    }
-    remainingAttempts.value = Number(payload.remainingAttempts ?? Math.max(0, remainingAttempts.value - 1))
-    evaluationState.value = {
-      ...evaluationState.value,
-      ...(payload.evaluationState || {}),
-      remainingAttempts: remainingAttempts.value,
-      userScore: Number(payload.userScore ?? totalScore.value),
-    }
-
-    const email = currentUser.value?.email
-    if (email) {
-      updateTask(email, taskId, {
-        questions: questions.value,
-        remainingAttempts: remainingAttempts.value,
-        userScore: evaluationState.value.userScore,
-        keyUnlocked: false,
-        evaluationState: evaluationState.value,
-      })
-      tasks.value = getUserTasks(email)
-    }
-
-    syncCorrectionInputsFromQuestions(questions.value)
-    isEditing.value = false
-  } catch (_) {
-    actionError.value =
-      'Tidak dapat terhubung ke server untuk memeriksa ulang jawaban. Silakan coba lagi.'
-  } finally {
-    isRetryingAi.value = false
-  }
 }
 
 function handleClaimReward() {
@@ -825,7 +768,7 @@ function handleClaimReward() {
                 <div>
                   <div class="text-sm font-semibold text-[#0A2540] leading-relaxed">
                     <span>{{ item.id }}. </span>
-                    <MathRichText :content="item.question" inline />
+                    <MathRichText :content="stripLeadingQuestionNumber(item.question)" inline />
                   </div>
 
                   <!-- Status & Jawaban Pill Siswa -->
@@ -862,8 +805,8 @@ function handleClaimReward() {
                     <MathRichText :content="item.aiFeedback || item.explanation" inline />
                   </div>
 
-                  <!-- Pemberitahuan Sederhana & Input Perbaikan SEBELUM Kunci Terbuka -->
-                  <div v-if="!item.isCorrect && !isKeyUnlocked" class="mt-2.5 space-y-2">
+                  <!-- Pemberitahuan Sederhana SEBELUM Kunci Terbuka -->
+                  <div v-if="!item.isCorrect && !isKeyUnlocked" class="mt-2.5">
                     <p class="text-xs font-medium text-[#DC2626]">
                       {{
                         remainingAttempts > 0
@@ -871,16 +814,6 @@ function handleClaimReward() {
                           : 'Jawaban belum tepat.'
                       }}
                     </p>
-
-                    <div v-if="isEditing" class="flex items-center gap-2 pt-1">
-                      <input
-                        v-model="correctionInputs[item.id]"
-                        type="text"
-                        :disabled="isRetryingAi"
-                        placeholder="Tuliskan jawaban perbaikan..."
-                        class="w-80 max-w-full rounded-xl border border-red-300 bg-white px-3 py-1.5 text-xs text-[#0A2540] outline-none focus:border-[#2D6BE4] disabled:opacity-60"
-                      />
-                    </div>
                   </div>
 
                   <!-- Jawaban Benar & Penjelasan AI HANYA SETELAH Finalisasi atau Buka Kunci -->
@@ -959,17 +892,12 @@ function handleClaimReward() {
             <button
               v-if="!isKeyUnlocked && wrongCount > 0 && remainingAttempts > 0"
               type="button"
-              :disabled="isRetryingAi || isFinalizing || isRevealingKey"
+              data-testid="retry-answer-upload-btn"
+              :disabled="isFinalizing || isRevealingKey"
               @click="handlePerbaikiJawaban"
               class="rounded-xl border border-[#2D6BE4] bg-[#EAF5FD] px-5 py-2.5 text-xs font-medium text-[#2D6BE4] transition hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
             >
-              {{
-                isRetryingAi
-                  ? 'AI Memeriksa Perbaikan...'
-                  : isEditing
-                    ? '✓ Simpan & Periksa Ulang (AI)'
-                    : `Perbaiki Jawaban (${remainingAttempts}x sisa)`
-              }}
+              Perbaiki Jawaban ({{ remainingAttempts }}x sisa)
             </button>
 
             <button
@@ -1095,7 +1023,7 @@ function handleClaimReward() {
 
               <div>
                 <div class="text-sm font-semibold text-[#0A2540] leading-relaxed">
-                  <MathRichText :content="item.question" />
+                  <MathRichText :content="stripLeadingQuestionNumber(item.question)" />
                 </div>
 
                 <div class="mt-1.5 inline-flex flex-wrap items-center gap-2 rounded-xl bg-[#E1F7E9] px-3 py-1 text-xs font-medium text-[#16A34A]">

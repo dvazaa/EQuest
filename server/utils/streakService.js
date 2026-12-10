@@ -1184,17 +1184,39 @@ export async function getTaskEvaluationFromMysql(authEmail, rawTaskId) {
 }
 
 /**
- * Memperbaiki jawaban yang SALAH menggunakan pemeriksaan ulang Gemini AI di backend.
- * - Mengabaikan upaya mengubah soal yang sudah benar (mencegah manipulasi poin).
- * - Mengurangi remaining_attempts secara otoritatif di MySQL.
+ * Memperbaiki jawaban yang SALAH menggunakan pemeriksaan ulang Gemini AI di backend
+ * (mendukung file revisi PDF/Gambar/Teks maupun perbaikan ketikan).
+ * - Jawaban yang sudah benar TIDAK PERNAH diubah atau dimanipulasi.
+ * - Mengurangi remaining_attempts secara otoritatif di MySQL hanya jika pemeriksaan berhasil.
  * - Tetap menyembunyikan kunci jawaban & penjelasan AI sebelum finalisasi/buka kunci.
  */
-export async function retryTaskEvaluationInMysql(authEmail, rawTaskId, correctionsMap, evaluateEditedFn) {
+export async function retryTaskEvaluationInMysql(
+  authEmail,
+  rawTaskId,
+  retryInput,
+  evaluateEditedFn
+) {
   const normalized = normalizeEmail(authEmail)
   const clientTaskId = String(rawTaskId ?? '').trim().slice(0, 64)
-  if (!normalized || !clientTaskId || !correctionsMap || typeof correctionsMap !== 'object') {
+  if (!normalized || !clientTaskId) {
     return { ok: false, status: 400, code: 'INVALID_RETRY_PAYLOAD', message: 'Data perbaikan jawaban tidak valid.' }
   }
+
+  // Kompatibel dengan pemanggilan lama (object correctionsMap langsung) maupun baru ({ corrections, hasRevisedFile, typedAnswerText, answerFileName })
+  const isStructuredInput =
+    retryInput &&
+    typeof retryInput === 'object' &&
+    ('hasRevisedFile' in retryInput || 'corrections' in retryInput || 'typedAnswerText' in retryInput)
+  const correctionsMap = isStructuredInput
+    ? retryInput.corrections && typeof retryInput.corrections === 'object'
+      ? retryInput.corrections
+      : {}
+    : retryInput && typeof retryInput === 'object'
+      ? retryInput
+      : {}
+  const hasRevisedFile = Boolean(isStructuredInput && retryInput.hasRevisedFile)
+  const typedAnswerText = isStructuredInput ? String(retryInput.typedAnswerText || '').trim() : ''
+  const revisedAnswerFileName = isStructuredInput ? retryInput.answerFileName || null : null
 
   const db = getDbPool()
   const [uRows] = await db.query('SELECT `id` FROM `users` WHERE `email` = ? LIMIT 1', [normalized])
@@ -1222,34 +1244,76 @@ export async function retryTaskEvaluationInMysql(authEmail, rawTaskId, correctio
     return { ok: false, status: 400, code: 'NO_REMAINING_ATTEMPTS', message: 'Kesempatan perbaikan jawaban sudah habis.' }
   }
 
-  // Ambil HANYA soal yang masih SALAH dan memiliki input perbaikan tidak kosong
-  const editedWrongQuestions = preParsed.questions
-    .filter((q) => !q.isCorrect)
-    .map((q) => {
+  const wrongQuestions = preParsed.questions.filter((q) => !q.isCorrect)
+  if (wrongQuestions.length === 0) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'NO_WRONG_QUESTIONS',
+      message: 'Seluruh jawabanmu sudah benar. Kamu bisa langsung menekan Selesai & Ambil Poin.',
+    }
+  }
+
+  // Ambil HANYA soal yang masih SALAH untuk diperiksa ulang (soal yang sudah benar dilindungi!)
+  let targetWrongQuestions = []
+  if (hasRevisedFile || typedAnswerText) {
+    targetWrongQuestions = wrongQuestions.map((q) => {
       const rawVal = correctionsMap[String(q.id)] ?? correctionsMap[Number(q.id)]
       const trimmed = rawVal !== undefined && rawVal !== null ? String(rawVal).trim() : ''
-      if (!trimmed) return null
       return {
         id: Number(q.id),
         question: String(q.question || ''),
         correctAnswer: String(q.correctAnswer || ''),
+        previousUserAnswer: String(q.userAnswer || ''),
         userAnswer: trimmed,
       }
     })
-    .filter(Boolean)
+  } else {
+    targetWrongQuestions = wrongQuestions
+      .map((q) => {
+        const rawVal = correctionsMap[String(q.id)] ?? correctionsMap[Number(q.id)]
+        const trimmed = rawVal !== undefined && rawVal !== null ? String(rawVal).trim() : ''
+        if (!trimmed) return null
+        return {
+          id: Number(q.id),
+          question: String(q.question || ''),
+          correctAnswer: String(q.correctAnswer || ''),
+          previousUserAnswer: String(q.userAnswer || ''),
+          userAnswer: trimmed,
+        }
+      })
+      .filter(Boolean)
+  }
 
-  if (editedWrongQuestions.length === 0) {
+  if (targetWrongQuestions.length === 0) {
     return {
       ok: false,
       status: 400,
       code: 'EMPTY_CORRECTIONS',
-      message: 'Tuliskan perbaikan minimal pada satu soal yang masih salah.',
+      message: 'Unggah file jawaban revisi atau tuliskan perbaikan minimal pada satu soal yang masih salah.',
     }
   }
 
-  // Panggil Gemini AI untuk memeriksa ulang jawaban perbaikan secara objektif
-  const aiEvaluations = await evaluateEditedFn(editedWrongQuestions)
-  if (!Array.isArray(aiEvaluations) || aiEvaluations.length === 0) {
+  // Panggil Gemini AI untuk memeriksa ulang soal yang salah berdasarkan file revisi / ketikan
+  const aiResult = await evaluateEditedFn(targetWrongQuestions, preParsed.questions)
+  if (aiResult && !Array.isArray(aiResult) && aiResult.ok === false) {
+    return {
+      ok: false,
+      status: aiResult.status || 422,
+      code: aiResult.code || 'AI_RETRY_EVALUATION_FAILED',
+      message:
+        aiResult.message ||
+        'AI gagal memeriksa ulang file revisi. Kesempatan perbaikan tidak berkurang; silakan coba lagi.',
+    }
+  }
+
+  const aiEvaluations = Array.isArray(aiResult)
+    ? aiResult
+    : Array.isArray(aiResult?.evaluations)
+      ? aiResult.evaluations
+      : []
+
+  if (aiEvaluations.length === 0) {
     return {
       ok: false,
       status: 503,
@@ -1286,15 +1350,19 @@ export async function retryTaskEvaluationInMysql(authEmail, rawTaskId, correctio
       // Soal yang sudah benar TIDAK boleh diubah atau dimanipulasi
       if (q.isCorrect) return q
 
-      const edited = editedWrongQuestions.find((eq) => Number(eq.id) === Number(q.id))
-      if (!edited) return q
+      const target = targetWrongQuestions.find((eq) => Number(eq.id) === Number(q.id))
+      if (!target) return q
 
       const aiEv = aiEvaluations.find((ev) => Number(ev.id) === Number(q.id))
       if (!aiEv || typeof aiEv.isCorrect !== 'boolean') return q
 
+      const extractedRevised = String(
+        aiEv.extractedUserAnswer ?? aiEv.userAnswer ?? target.userAnswer ?? ''
+      ).trim()
+
       return {
         ...q,
-        userAnswer: edited.userAnswer,
+        userAnswer: extractedRevised || q.userAnswer,
         isCorrect: Boolean(aiEv.isCorrect),
         aiFeedback: String(aiEv.aiExplanation || q.aiFeedback || '').trim(),
         hint: String(aiEv.hint || q.hint || '').trim(),
@@ -1311,6 +1379,7 @@ export async function retryTaskEvaluationInMysql(authEmail, rawTaskId, correctio
       evaluated: true,
       remainingAttempts: nextRemaining,
       userScore: nextScore,
+      answerFileName: revisedAnswerFileName || parsed.evaluationState.answerFileName || null,
       evaluatedAt: new Date().toISOString(),
     }
 

@@ -972,15 +972,66 @@ app.get('/api/tasks/:taskId/evaluation', verifyAuthToken, async (req, res) => {
   }
 })
 
-// 4B. Perbaiki Jawaban yang Salah & Periksa Ulang dengan Gemini AI (Terlindungi JWT, Kunci Tetap Disembunyikan)
-app.post('/api/tasks/:taskId/retry', verifyAuthToken, async (req, res) => {
+// 4B. Perbaiki Jawaban yang Salah & Periksa Ulang dengan Gemini AI (Mendukung File Revisi PDF/Gambar/Teks & Ketikan, Terlindungi JWT)
+app.post('/api/tasks/:taskId/retry', verifyAuthToken, handleOptionalAnswerFileUpload, async (req, res) => {
   try {
-    const { corrections } = req.body || {}
-    if (!corrections || typeof corrections !== 'object') {
+    const file = req.file || null
+    const typedAnswerText = String(req.body?.typedAnswerText || '').trim()
+    let corrections = {}
+    if (typeof req.body?.corrections === 'string' && req.body.corrections.trim()) {
+      try {
+        corrections = JSON.parse(req.body.corrections)
+      } catch (_) {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_RETRY_PAYLOAD',
+          message: 'Format data perbaikan jawaban tidak valid.',
+        })
+      }
+    } else if (req.body?.corrections && typeof req.body.corrections === 'object') {
+      corrections = req.body.corrections
+    }
+
+    let answerFileText = ''
+    let resolvedFileMime = null
+    if (file) {
+      if (!file.buffer || file.buffer.length === 0) {
+        return res.status(400).json({
+          success: false,
+          code: 'EMPTY_UPLOADED_FILE',
+          message: 'File jawaban revisi kosong (0 byte). Pilih file PDF atau gambar yang valid.',
+        })
+      }
+      const ext = (path.extname(file.originalname || '') || '').trim().toLowerCase()
+      if (ext === '.txt' || String(file.mimetype || '').toLowerCase() === 'text/plain') {
+        answerFileText = file.buffer.toString('utf-8').trim()
+        if (!answerFileText) {
+          return res.status(400).json({
+            success: false,
+            code: 'EMPTY_UPLOADED_FILE',
+            message: 'File teks jawaban revisi kosong. Silakan periksa kembali isi file.',
+          })
+        }
+      } else {
+        resolvedFileMime = resolveGeminiFileMimeType(file)
+        if (!resolvedFileMime) {
+          return res.status(400).json({
+            success: false,
+            code: 'UNSUPPORTED_FILE_TYPE',
+            message: 'Format file jawaban revisi belum didukung. Gunakan PDF, JPG, atau PNG (maksimal 10 MB).',
+          })
+        }
+      }
+    }
+
+    const hasCorrectionEntries = Object.values(corrections).some(
+      (v) => v !== undefined && v !== null && String(v).trim().length > 0
+    )
+    if (!file && !typedAnswerText && !hasCorrectionEntries) {
       return res.status(400).json({
         success: false,
-        code: 'INVALID_RETRY_PAYLOAD',
-        message: 'Masukkan jawaban perbaikan terlebih dahulu.',
+        code: 'EMPTY_CORRECTIONS',
+        message: 'Unggah file jawaban revisi atau ketik perbaikan jawaban terlebih dahulu.',
       })
     }
 
@@ -995,48 +1046,137 @@ app.post('/api/tasks/:taskId/retry', verifyAuthToken, async (req, res) => {
     const result = await retryTaskEvaluationInMysql(
       req.auth.email,
       req.params.taskId,
-      corrections,
-      async (editedWrongQuestions) => {
-        const qaBlock = editedWrongQuestions
-          .map(
-            (q, idx) =>
-              `${idx + 1}. [ID: ${q.id}]\n   Soal: ${q.question}\n   Kunci Referensi: ${q.correctAnswer}\n   Jawaban Perbaikan Siswa: ${q.userAnswer}`
-          )
+      {
+        corrections,
+        hasRevisedFile: Boolean(file),
+        typedAnswerText,
+        answerFileName: file?.originalname || null,
+      },
+      async (targetWrongQuestions) => {
+        const qaBlock = targetWrongQuestions
+          .map((q, idx) => {
+            const typedLine = q.userAnswer ? `\n   Jawaban Perbaikan Ketikan: ${q.userAnswer}` : ''
+            return `${idx + 1}. [ID: ${q.id}]\n   Soal: ${q.question}\n   Kunci Referensi: ${q.correctAnswer}\n   Jawaban Sebelumnya (Salah): ${q.previousUserAnswer || '-'}${typedLine}`
+          })
           .join('\n\n')
 
+        const extraText = [
+          answerFileText ? `Isi File Teks Revisi Siswa (${file?.originalname || 'revisi.txt'}):\n${answerFileText}` : '',
+          typedAnswerText ? `Teks Jawaban Revisi Siswa:\n${typedAnswerText}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n')
+
+        const sourceDesc =
+          file && resolvedFileMime
+            ? `Siswa mengunggah FILE JAWABAN REVISI (${resolvedFileMime}, nama: "${file.originalname || 'revisi'}"). WAJIB baca isi file revisi terlampir dengan teliti dan cari jawaban terbaru untuk nomor-nomor soal yang masih salah di bawah!`
+            : answerFileText
+              ? 'Siswa mengunggah file teks jawaban revisi. Baca seluruh isi teks revisi tersebut dan cocokkan dengan soal yang masih salah di bawah.'
+              : 'Siswa mengirimkan perbaikan jawaban ketikan untuk soal yang masih salah di bawah.'
+
         const retryPrompt = `Kamu adalah guru pemeriksa jawaban yang objektif dan teliti di EQuest.
-Periksa jawaban perbaikan terbaru siswa terhadap setiap soal di bawah ini secara matematis, logis, dan konseptual.
 
-DAFTAR SOAL PERBAIKAN (${editedWrongQuestions.length} soal):
+TUGAS REVISI:
+${sourceDesc}
+Periksa ulang HANYA soal-soal yang sebelumnya SALAH berikut ini terhadap jawaban revisi terbaru siswa secara matematis, logis, dan konseptual.
+
+DAFTAR SOAL YANG PERLU DIPERIKSA ULANG (${targetWrongQuestions.length} soal):
 ${qaBlock}
-
-ATURAN:
-1. Periksa ulang perhitungan/konsep soal secara mandiri.
-2. Set "isCorrect": true HANYA jika jawaban perbaikan siswa benar secara konsep/hasil akhir.
-3. Set "isCorrect": false jika masih salah, meleset, atau belum lengkap.
-4. "aiExplanation": Penjelasan spesifik dalam Bahasa Indonesia (hanya akan disimpan di server sampai finalisasi).
-5. "hint": 1 kalimat singkat.
+${extraText ? `\n${extraText}\n` : ''}
+ATURAN KETAT:
+1. Jika siswa mengunggah file revisi tetapi isinya KOSONG, RUSAK, BURAM/TIDAK TERBACA, atau TIDAK RELEVAN SAMA SEKALI dengan soal-soal di atas, WAJIB kembalikan:
+   "isRelevantDocument": false, isi "unreadableReason" dalam Bahasa Indonesia yang jelas, dan "evaluations": [].
+2. JANGAN PERNAH menyalin Kunci Referensi sebagai "extractedUserAnswer". Field "extractedUserAnswer" HARUS berisi jawaban aktual terbaru siswa dari file revisi/ketikan untuk ID soal tersebut (jika nomor soal itu tidak direvisi di file, pertahankan jawaban sebelumnya atau tulis "(Tidak direvisi pada file)" dan set "isCorrect": false).
+3. Set "isCorrect": true HANYA jika jawaban revisi siswa benar secara hasil/konsep/makna. Set "isCorrect": false jika masih salah.
+4. Kembalikan TEPAT ${targetWrongQuestions.length} item di "evaluations" dengan "id" yang persis sama seperti [ID: ...].
+5. "aiExplanation": Penjelasan spesifik dalam Bahasa Indonesia (hanya disimpan di server hingga finalisasi).
 
 Kembalikan HANYA JSON Object murni:
 {
+  "isRelevantDocument": true,
+  "unreadableReason": "",
   "evaluations": [
     {
       "id": 1,
+      "extractedUserAnswer": "Jawaban revisi persis siswa untuk soal ini",
       "isCorrect": true,
-      "aiExplanation": "Penjelasan spesifik evaluasi",
+      "aiExplanation": "Penjelasan spesifik evaluasi revisi",
       "hint": "Ringkasan singkat"
     }
   ]
 }`
 
-        const response = await generateWithGeminiCascade([{ text: retryPrompt }], 25000)
-        const parsed = parseAiEvaluationObjectSafely(response.text || '')
-        const list = Array.isArray(parsed)
-          ? parsed
-          : Array.isArray(parsed?.evaluations)
-            ? parsed.evaluations
-            : []
-        return list
+        const contents = [{ text: retryPrompt }]
+        if (file && resolvedFileMime) {
+          contents.push({
+            inlineData: {
+              data: file.buffer.toString('base64'),
+              mimeType: resolvedFileMime,
+            },
+          })
+        }
+
+        try {
+          const response = await generateWithGeminiCascade(
+            contents,
+            file && resolvedFileMime ? 55000 : 25000
+          )
+          const parsed = parseAiEvaluationObjectSafely(response.text || '')
+
+          if (parsed && !Array.isArray(parsed) && typeof parsed === 'object') {
+            if (parsed.isRelevantDocument === false) {
+              return {
+                ok: false,
+                status: 422,
+                code: 'IRRELEVANT_OR_INVALID_ANSWER_FILE',
+                message:
+                  String(parsed.unreadableReason || '').trim() ||
+                  'Isi file revisi tidak sesuai dengan soal tugas atau tidak terbaca jelas. Kesempatan perbaikan tidak berkurang.',
+              }
+            }
+            const list = Array.isArray(parsed.evaluations) ? parsed.evaluations : []
+            if (list.length > 0) {
+              return { ok: true, evaluations: list }
+            }
+          } else if (Array.isArray(parsed) && parsed.length > 0) {
+            return { ok: true, evaluations: parsed }
+          }
+
+          return {
+            ok: false,
+            status: 422,
+            code: 'AI_EVALUATION_INCOMPLETE',
+            message:
+              'AI tidak dapat memastikan hasil pemeriksaan file revisi. Kesempatan perbaikan tidak berkurang; silakan unggah file yang jelas dan coba lagi.',
+          }
+        } catch (aiErr) {
+          const errMsg = String(aiErr?.message || aiErr || '')
+          if (
+            errMsg.includes('INVALID_ARGUMENT') ||
+            errMsg.includes('Unable to process input') ||
+            errMsg.includes('corrupted') ||
+            errMsg.includes('malformed') ||
+            errMsg.includes('no pages')
+          ) {
+            return {
+              ok: false,
+              status: 422,
+              code: 'UNREADABLE_UPLOADED_FILE',
+              message:
+                'File jawaban revisi tidak dapat dibaca (rusak, terproteksi password, atau tidak valid). Kesempatan perbaikan tidak berkurang.',
+            }
+          }
+          if (errMsg.includes('Timeout') || errMsg.includes('Waktu permintaan AI habis')) {
+            return {
+              ok: false,
+              status: 504,
+              code: 'AI_EVALUATION_TIMEOUT',
+              message:
+                'Waktu pemeriksaan AI habis saat membaca file revisi. Kesempatan perbaikan tidak berkurang; silakan coba lagi.',
+            }
+          }
+          throw aiErr
+        }
       }
     )
 
@@ -1061,7 +1201,7 @@ Kembalikan HANYA JSON Object murni:
     return res.status(503).json({
       success: false,
       code: 'RETRY_EVALUATION_FAILED',
-      message: 'Gagal memeriksa ulang jawaban perbaikan dengan Gemini AI. Silakan coba lagi.',
+      message: 'Gagal memeriksa ulang jawaban revisi dengan Gemini AI. Kesempatan perbaikan tidak berkurang; silakan coba lagi.',
     })
   }
 })
