@@ -15,7 +15,7 @@ import {
 const route = useRoute()
 const router = useRouter()
 
-const taskId = route.query.id || '1'
+const taskId = route.query.id || route.query.taskId || '1'
 const viewMode = ref(route.query.mode || 'eval') // 'study' | 'eval' | 'score'
 const activeTab = ref('all') // 'all' | 'correct' | 'wrong'
 
@@ -488,36 +488,63 @@ function handleClaimReward() {
                     <MathRichText :content="item.question" inline />
                   </div>
 
-                  <!-- Jawaban Pill Siswa -->
-                  <div class="mt-2.5">
+                  <!-- Status & Jawaban Pill Siswa -->
+                  <div class="mt-2.5 flex flex-wrap items-center gap-2">
                     <span
-                      class="inline-flex items-center gap-2 rounded-xl px-3.5 py-1 text-xs"
+                      class="inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
                       :class="
                         item.isCorrect
                           ? 'bg-[#E1F7E9] text-[#16A34A]'
                           : 'bg-[#FEE2E2] text-[#DC2626]'
                       "
                     >
-                      <span class="font-semibold">Jawabanmu</span>
-                      <MathRichText :content="item.userAnswer" inline class="font-medium" />
+                      {{ item.isCorrect ? 'Benar' : 'Salah' }}
+                    </span>
+                    <span
+                      class="inline-flex flex-wrap items-center gap-2 rounded-xl px-3.5 py-1 text-xs"
+                      :class="
+                        item.isCorrect
+                          ? 'bg-[#E1F7E9] text-[#16A34A]'
+                          : 'bg-[#FEE2E2] text-[#DC2626]'
+                      "
+                    >
+                      <span class="font-semibold">Jawabanmu:</span>
+                      <MathRichText :content="item.userAnswer || '(Tidak dijawab)'" inline class="font-medium" />
                     </span>
                   </div>
 
-                  <!-- Hint & Retry Input jika salah -->
-                  <div v-if="!item.isCorrect" class="mt-2 space-y-2">
-                    <p class="text-xs font-medium text-[#DC2626]">
+                  <!-- Ringkasan Evaluasi AI untuk Jawaban Benar -->
+                  <div
+                    v-if="item.isCorrect && (item.aiFeedback || item.hint)"
+                    class="mt-2 rounded-xl border border-[#C6F0D6] bg-[#F4FDF7] px-3.5 py-2 text-xs text-slate-700 leading-relaxed"
+                  >
+                    <span class="font-semibold text-[#15803D]">Catatan AI: </span>
+                    <MathRichText :content="item.aiFeedback || item.hint" inline />
+                  </div>
+
+                  <!-- Jawaban Benar, Penjelasan AI & Retry Input jika salah -->
+                  <div v-if="!item.isCorrect" class="mt-2.5 space-y-2">
+                    <div
+                      v-if="item.correctAnswer"
+                      class="inline-flex flex-wrap items-center gap-2 rounded-xl border border-[#C6F0D6] bg-[#E1F7E9] px-3.5 py-1.5 text-xs text-[#15803D]"
+                    >
+                      <span class="font-semibold">Jawaban yang benar:</span>
+                      <MathRichText :content="item.correctAnswer" inline class="font-semibold text-[#0F6F32]" />
+                    </div>
+
+                    <div class="rounded-xl border border-[#E2E8F0] bg-[#F8FBFF] px-3.5 py-2.5 text-xs text-slate-700 leading-relaxed">
+                      <p class="font-semibold text-[#0A2540] mb-1">Penjelasan AI:</p>
                       <MathRichText
-                        :content="item.hint || 'Belum tepat. Mau coba perbaiki dulu?'"
-                        inline
+                        :content="item.aiFeedback || item.explanation || item.hint || 'Jawaban belum tepat. Periksa kembali langkah perhitungan atau konsep utama soal.'"
                       />
-                    </p>
+                    </div>
 
                     <div v-if="isEditing" class="flex items-center gap-2 pt-1">
                       <input
                         v-model="correctionInputs[item.id]"
                         type="text"
                         placeholder="Tuliskan jawaban perbaikan..."
-                        class="w-80 rounded-xl border border-red-300 bg-white px-3 py-1.5 text-xs text-[#0A2540] outline-none focus:border-[#2D6BE4]"
+                        class="w-80 max-w-full rounded-xl border border-red-300 bg-white px-3 py-1.5 text-xs text-[#0A2540] outline-none focus:border-[#2D6BE4]"
                       />
                     </div>
                   </div>

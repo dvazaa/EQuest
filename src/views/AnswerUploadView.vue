@@ -9,8 +9,10 @@ import {
   getUserTasks,
   updateTask,
   applyUserAnswersToQuestions,
-  DEFAULT_DATABASE_QUESTIONS,
 } from '../utils/equestState'
+
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+const ALLOWED_EXTENSIONS = new Set(['pdf', 'png', 'jpg', 'jpeg', 'webp', 'txt'])
 
 const router = useRouter()
 const route = useRoute()
@@ -37,37 +39,70 @@ onMounted(() => {
 })
 
 const taskQuestions = computed(() => {
-  return currentTask.value?.questions || DEFAULT_DATABASE_QUESTIONS
+  return Array.isArray(currentTask.value?.questions) ? currentTask.value.questions : []
 })
 
+function formatFileSize(bytes) {
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`
+}
+
 function triggerFileInput() {
+  if (isCheckingAi.value) return
   fileInput.value?.click()
+}
+
+function acceptIncomingFile(file) {
+  if (!file) return
+  errorMessage.value = ''
+
+  const ext = (file.name.split('.').pop() || '').trim().toLowerCase()
+  if (!ALLOWED_EXTENSIONS.has(ext)) {
+    errorMessage.value = 'Format file jawaban belum didukung. Gunakan file PDF, JPG, atau PNG.'
+    if (fileInput.value) fileInput.value.value = ''
+    return
+  }
+
+  if (file.size > MAX_UPLOAD_BYTES) {
+    errorMessage.value = 'Ukuran file jawaban melebihi batas maksimal 10 MB. Pilih file yang lebih kecil.'
+    if (fileInput.value) fileInput.value.value = ''
+    return
+  }
+
+  if (file.size === 0) {
+    errorMessage.value = 'File jawaban yang dipilih kosong (0 KB). Periksa kembali file jawaban kamu.'
+    if (fileInput.value) fileInput.value.value = ''
+    return
+  }
+
+  selectedFile.value = {
+    name: file.name,
+    size: formatFileSize(file.size),
+    type: ext.toUpperCase() || 'PDF',
+    raw: file,
+  }
 }
 
 function handleFileChange(event) {
   const file = event.target.files?.[0]
-  if (file) {
-    selectedFile.value = {
-      name: file.name,
-      size: Math.max(1, Math.round(file.size / 1024)) + ' KB',
-      type: file.name.split('.').pop()?.toUpperCase() || 'PDF',
-      raw: file,
-    }
-    errorMessage.value = ''
-  }
+  acceptIncomingFile(file)
 }
 
 function handleDrop(event) {
   event.preventDefault()
+  if (isCheckingAi.value) return
   const file = event.dataTransfer?.files?.[0]
-  if (file) {
-    selectedFile.value = {
-      name: file.name,
-      size: Math.max(1, Math.round(file.size / 1024)) + ' KB',
-      type: file.name.split('.').pop()?.toUpperCase() || 'PDF',
-      raw: file,
-    }
-    errorMessage.value = ''
+  acceptIncomingFile(file)
+}
+
+function clearSelectedFile() {
+  if (isCheckingAi.value) return
+  selectedFile.value = null
+  errorMessage.value = ''
+  if (fileInput.value) {
+    fileInput.value.value = ''
   }
 }
 
@@ -79,121 +114,187 @@ function hasAnyTypedAnswer() {
 }
 
 function handleStudyMode() {
+  if (isCheckingAi.value) return
   // Mode langsung melihat jawaban: tandai bahwa pengguna langsung lihat jawaban (tanpa poin XP!)
   const email = currentUser.value?.email
+  const resolvedTaskId = currentTask.value?.id ?? taskId
   if (email && currentTask.value) {
-    updateTask(email, taskId, {
+    updateTask(email, resolvedTaskId, {
       directStudy: true,
       hasSubmittedAnswer: false,
     })
   }
   router.push({
     path: '/answer',
-    query: { id: taskId, mode: 'study', direct: '1' },
+    query: { id: resolvedTaskId, mode: 'study', direct: '1' },
   })
 }
 
 async function handleContinue() {
-  const typed = hasAnyTypedAnswer()
-  if (!selectedFile.value && !typed) {
+  if (isCheckingAi.value) return
+
+  const email = currentUser.value?.email
+  if (!email) {
+    router.push('/login')
+    return
+  }
+
+  if (!currentTask.value || taskQuestions.value.length === 0) {
     errorMessage.value =
-      'Silakan ketik jawabanmu pada bubble jawaban di bawah atau unggah file jawaban terlebih dahulu.'
+      'Data soal tugas tidak ditemukan. Silakan kembali ke halaman Tugas Saya atau unggah soal terlebih dahulu.'
+    return
+  }
+
+  const typed = hasAnyTypedAnswer()
+  if (!selectedFile.value?.raw && !typed) {
+    errorMessage.value =
+      'Silakan unggah file jawaban atau ketik jawabanmu pada kolom di bawah terlebih dahulu.'
     return
   }
 
   errorMessage.value = ''
   isCheckingAi.value = true
-  const email = currentUser.value?.email
 
-  if (email && currentTask.value) {
-    let rawTextFromAnswerFile = answerText.value.trim()
-    if (
-      !rawTextFromAnswerFile &&
-      selectedFile.value?.raw &&
-      selectedFile.value.name.toLowerCase().endsWith('.txt')
-    ) {
-      try {
-        rawTextFromAnswerFile = (await selectedFile.value.raw.text()).trim()
-      } catch (_) {
-        // ignore
-      }
-    }
+  try {
+    const resolvedTaskId = currentTask.value.id ?? taskId
+    const baseQuestions = taskQuestions.value.map((q, idx) => ({
+      ...q,
+      id: Number(q.id) || idx + 1,
+    }))
 
-    let updatedQuestions = currentTask.value.questions || DEFAULT_DATABASE_QUESTIONS
+    let preparedQuestions = baseQuestions
+    const combinedTypedParts = []
 
-    if (typed || rawTextFromAnswerFile) {
-      // Evaluasi awal jawaban yang diketik pengguna terhadap soal tugas tersebut
-      updatedQuestions = applyUserAnswersToQuestions(
-        updatedQuestions,
-        rawTextFromAnswerFile,
+    if (typed) {
+      preparedQuestions = applyUserAnswersToQuestions(
+        baseQuestions,
+        answerText.value.trim(),
         perQuestionInputs.value
       )
-    } else if (selectedFile.value) {
-      // Jika mengunggah file gambar/PDF jawaban pada soal kustom yang belum punya userAnswer
-      updatedQuestions = updatedQuestions.map((q) => {
-        if (!q.userAnswer) {
-          return {
-            ...q,
-            userAnswer: q.correctAnswer,
-            isCorrect: true,
-          }
-        }
-        return q
-      })
+      if (answerText.value.trim()) {
+        combinedTypedParts.push(answerText.value.trim())
+      }
+      const perQEntries = Object.entries(perQuestionInputs.value)
+        .filter(([, val]) => val && String(val).trim())
+        .map(([qId, val]) => `${qId}. ${String(val).trim()}`)
+      if (perQEntries.length > 0) {
+        combinedTypedParts.push(perQEntries.join('\n'))
+      }
+    } else {
+      // Kosongkan userAnswer lama agar AI benar-benar membaca isi file jawaban yang baru diunggah
+      preparedQuestions = baseQuestions.map((q) => ({
+        ...q,
+        userAnswer: '',
+      }))
     }
 
-    // Periksa jawaban menggunakan AI di backend (/api/evaluate-answers) agar koreksi lebih cerdas
-    try {
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), 15000)
+    const questionsPayload = preparedQuestions.map((q) => ({
+      id: q.id,
+      question: q.question,
+      correctAnswer: q.correctAnswer,
+      userAnswer: typed ? q.userAnswer || '' : '',
+    }))
 
+    const formData = new FormData()
+    formData.append('taskId', String(resolvedTaskId))
+    formData.append('questions', JSON.stringify(questionsPayload))
+    if (combinedTypedParts.length > 0) {
+      formData.append('typedAnswerText', combinedTypedParts.join('\n'))
+    }
+    if (selectedFile.value?.raw) {
+      formData.append('file', selectedFile.value.raw)
+    }
+
+    const controller = new AbortController()
+    const timeoutMs = selectedFile.value?.raw ? 90000 : 45000
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+
+    let payload = null
+    let evalErrorMsg = ''
+
+    try {
       const res = await fetch(`${API_BASE_URL}/api/evaluate-answers`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ questions: updatedQuestions }),
+        body: formData,
         signal: controller.signal,
       })
-      clearTimeout(timer)
 
-      if (res.ok) {
-        const data = await res.json()
-        if (Array.isArray(data.evaluations) && data.evaluations.length > 0) {
-          updatedQuestions = updatedQuestions.map((q) => {
-            const found = data.evaluations.find((ev) => Number(ev.id) === Number(q.id))
-            if (found && q.userAnswer && q.userAnswer !== '(Belum diisi)') {
-              return {
-                ...q,
-                isCorrect: Boolean(found.isCorrect),
-                hint: found.hint || q.hint,
-              }
-            }
-            return q
-          })
-        }
+      payload = await res.json().catch(() => ({}))
+      if (!res.ok || payload?.success === false) {
+        evalErrorMsg =
+          payload?.message ||
+          `Server gagal memeriksa jawaban dengan AI (HTTP ${res.status}). Silakan coba lagi.`
       }
-    } catch (_) {
-      // Gunakan hasil evaluasi lokal jika backend sedang tidak aktif
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        evalErrorMsg =
+          'Waktu pemeriksaan AI habis karena file jawaban cukup besar atau layanan AI sedang padat. Silakan klik Periksa Jawaban sekali lagi.'
+      } else {
+        evalErrorMsg =
+          'Tidak dapat terhubung ke server pemeriksaan AI EQuest. Pastikan koneksi internet dan server backend aktif.'
+      }
+    } finally {
+      clearTimeout(timer)
     }
 
-    const totalQ = updatedQuestions.length || 1
-    const correctQ = updatedQuestions.filter((q) => q.isCorrect).length
+    if (
+      evalErrorMsg ||
+      !Array.isArray(payload?.evaluations) ||
+      payload.evaluations.length === 0
+    ) {
+      errorMessage.value =
+        evalErrorMsg ||
+        'AI tidak dapat memastikan hasil pemeriksaan dari file jawaban yang diunggah. Pastikan file terbaca jelas dan sesuai dengan soal.'
+      return
+    }
+
+    const evaluatedQuestions = baseQuestions.map((q) => {
+      const found = payload.evaluations.find((ev) => Number(ev.id) === Number(q.id))
+      if (!found || typeof found.isCorrect !== 'boolean') {
+        return null
+      }
+      return {
+        ...q,
+        userAnswer:
+          String(found.extractedUserAnswer || found.userAnswer || '').trim() ||
+          '(Tidak dijawab pada file)',
+        isCorrect: Boolean(found.isCorrect),
+        correctAnswer: String(found.correctAnswer || '').trim() || q.correctAnswer,
+        aiFeedback: String(found.aiExplanation || '').trim(),
+        hint:
+          String(found.hint || '').trim() ||
+          (found.isCorrect
+            ? 'Jawabanmu sudah tepat!'
+            : 'Jawaban belum tepat. Periksa pembahasan AI di bawah.'),
+      }
+    })
+
+    if (evaluatedQuestions.some((item) => item === null)) {
+      errorMessage.value =
+        'Hasil pemeriksaan AI tidak lengkap untuk seluruh nomor soal. Silakan klik Periksa Jawaban sekali lagi.'
+      return
+    }
+
+    const totalQ = evaluatedQuestions.length || 1
+    const correctQ = evaluatedQuestions.filter((q) => q.isCorrect).length
     const calculatedScore = Math.round((correctQ / totalQ) * 100)
 
-    updateTask(email, taskId, {
-      questions: updatedQuestions,
+    updateTask(email, resolvedTaskId, {
+      questions: evaluatedQuestions,
       userScore: calculatedScore,
       directStudy: false,
       hasSubmittedAnswer: true,
+      answerFileName: selectedFile.value?.name || null,
     })
+
+    // Mode periksa / halaman koreksi jawaban sesuai Desktop - 13
+    await router.push({
+      path: '/answer',
+      query: { id: resolvedTaskId, mode: 'eval' },
+    })
+  } finally {
+    isCheckingAi.value = false
   }
-
-  isCheckingAi.value = false
-
-  // Mode periksa / halaman koreksi jawaban sesuai Desktop - 13
-  router.push({
-    path: '/answer',
-    query: { id: taskId, mode: 'eval' },
-  })
 }
 </script>
 
@@ -277,8 +378,73 @@ async function handleContinue() {
               @change="handleFileChange"
             />
 
-            <!-- Dashed Drop Area -->
+            <!-- Kondisi 1: Ringkasan File Jawaban Terpilih (menggantikan area upload awal) -->
             <div
+              v-if="selectedFile"
+              data-testid="answer-file-summary"
+              class="space-y-4 rounded-2xl border border-[#B8DCFA] bg-[#EAF5FD] p-5"
+            >
+              <div class="flex flex-wrap items-start justify-between gap-3">
+                <div class="flex items-center gap-4 min-w-0 flex-1">
+                  <div class="flex h-14 w-12 shrink-0 items-center justify-center rounded-xl border border-slate-300 bg-white shadow-2xs">
+                    <svg
+                      class="h-7 w-7 text-[#2D6BE4]"
+                      fill="none"
+                      viewBox="0 0 24 24"
+                      stroke="currentColor"
+                    >
+                      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                    </svg>
+                  </div>
+
+                  <div class="min-w-0 flex-1">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="rounded-full bg-white px-2.5 py-0.5 text-[11px] font-semibold text-[#2D6BE4] border border-[#C5E4FA]">
+                        {{ isCheckingAi ? 'Sedang Diperiksa AI' : 'File Siap Diperiksa AI' }}
+                      </span>
+                      <span class="text-[11px] font-medium text-slate-500">
+                        {{ selectedFile.type }} &bull; {{ selectedFile.size }}
+                      </span>
+                    </div>
+                    <p class="mt-1 break-all text-sm font-semibold text-[#0A2540] sm:text-base">
+                      {{ selectedFile.name }}
+                    </p>
+                    <p class="mt-0.5 text-xs text-slate-500">
+                      {{
+                        isCheckingAi
+                          ? 'AI EQuest sedang membaca isi file jawaban dan membandingkannya dengan soal...'
+                          : 'Klik "Periksa Jawaban (AI)" agar AI membaca isi file ini dan menilai jawabanmu.'
+                      }}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  data-testid="answer-change-file-btn"
+                  :disabled="isCheckingAi"
+                  @click="triggerFileInput"
+                  class="rounded-xl border border-[#2D6BE4] bg-white px-4 py-2 text-xs font-medium text-[#2D6BE4] transition hover:bg-sky-50 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+                >
+                  Ganti File
+                </button>
+                <button
+                  type="button"
+                  data-testid="answer-remove-file-btn"
+                  :disabled="isCheckingAi"
+                  @click="clearSelectedFile"
+                  class="rounded-xl border border-red-200 bg-white px-4 py-2 text-xs font-medium text-red-600 transition hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+                >
+                  Hapus File
+                </button>
+              </div>
+            </div>
+
+            <!-- Kondisi 2: Dashed Drop Area (hanya tampil sebelum file dipilih) -->
+            <div
+              v-else
               @dragover.prevent
               @drop="handleDrop"
               class="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-[#88B8EF] bg-transparent p-5 text-center transition hover:bg-sky-50/50 sm:p-7"
@@ -302,18 +468,15 @@ async function handleContinue() {
 
               <button
                 type="button"
+                :disabled="isCheckingAi"
                 @click="triggerFileInput"
-                class="mt-3.5 rounded-xl bg-[#2D6BE4] px-6 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-blue-700 cursor-pointer"
+                class="mt-3.5 rounded-xl bg-[#2D6BE4] px-6 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
               >
                 Pilih File
               </button>
 
               <p class="mt-3 text-xs font-medium text-slate-400">
                 JPG, PNG, PDF &nbsp;|&nbsp; Maks 10 MB
-              </p>
-
-              <p v-if="selectedFile" class="mt-2 rounded-xl bg-green-50 px-4 py-1.5 text-xs font-medium text-green-700">
-                ✓ File terpilih: {{ selectedFile.name }} ({{ selectedFile.size }})
               </p>
             </div>
 
@@ -328,8 +491,9 @@ async function handleContinue() {
                 <button
                   v-if="taskQuestions.length > 1"
                   type="button"
+                  :disabled="isCheckingAi"
                   @click="showPerQuestionBubble = !showPerQuestionBubble"
-                  class="text-xs font-medium text-[#2D6BE4] underline hover:text-blue-700 cursor-pointer"
+                  class="text-xs font-medium text-[#2D6BE4] underline hover:text-blue-700 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                 >
                   {{ showPerQuestionBubble ? 'Gunakan 1 kolom teks gabungan' : 'Ketik per nomor soal (' + taskQuestions.length + ' soal)' }}
                 </button>
@@ -348,8 +512,9 @@ async function handleContinue() {
                   <input
                     v-model="perQuestionInputs[q.id]"
                     type="text"
+                    :disabled="isCheckingAi"
                     :placeholder="`Ketik jawaban untuk soal nomor ${idx + 1}...`"
-                    class="w-full rounded-xl border border-slate-300 bg-[#F8FBFF] px-3.5 py-2 text-xs text-[#0f2852] outline-none transition focus:border-[#2D6BE4] focus:bg-white"
+                    class="w-full rounded-xl border border-slate-300 bg-[#F8FBFF] px-3.5 py-2 text-xs text-[#0f2852] outline-none transition focus:border-[#2D6BE4] focus:bg-white disabled:opacity-60"
                   />
                 </div>
               </div>
@@ -359,19 +524,35 @@ async function handleContinue() {
                 <textarea
                   v-model="answerText"
                   rows="3"
+                  :disabled="isCheckingAi"
                   :placeholder="
                     taskQuestions.length === 1
                       ? `Ketik jawabanmu untuk soal: &quot;${(taskQuestions[0]?.question || '').replace(/\s+/g, ' ').slice(0, 80)}${(taskQuestions[0]?.question || '').length > 80 ? '...' : ''}&quot;...`
                       : 'Ketik atau tempel jawabanmu di sini (jika lebih dari 1 soal, pisahkan dengan baris baru atau nomor 1. 2. dst)...'
                   "
-                  class="w-full rounded-2xl border border-slate-300 bg-white p-4 text-sm text-[#0f2852] shadow-2xs outline-none transition focus:border-[#2D6BE4] placeholder:text-slate-400"
+                  class="w-full rounded-2xl border border-slate-300 bg-white p-4 text-sm text-[#0f2852] shadow-2xs outline-none transition focus:border-[#2D6BE4] placeholder:text-slate-400 disabled:opacity-60"
                 ></textarea>
               </div>
             </div>
 
+            <!-- Indikator Proses Pemeriksaan AI -->
+            <div
+              v-if="isCheckingAi"
+              data-testid="answer-checking-banner"
+              class="flex items-center gap-3 rounded-2xl border border-[#B8DCFA] bg-[#F4FAFF] px-4 py-3 text-xs font-medium text-[#0A2540] sm:text-sm"
+            >
+              <span
+                class="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-[#93C5FD] border-t-[#2D6BE4]"
+              ></span>
+              <span>
+                AI sedang membaca jawabanmu dan membandingkannya dengan setiap soal... Mohon tunggu beberapa detik.
+              </span>
+            </div>
+
             <p
               v-if="errorMessage"
-              class="rounded-xl bg-red-50 px-4 py-2.5 text-xs font-medium text-red-600"
+              data-testid="answer-error-banner"
+              class="rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-600 sm:text-sm"
             >
               ⚠️ {{ errorMessage }}
             </p>
@@ -384,8 +565,9 @@ async function handleContinue() {
                 </p>
                 <button
                   type="button"
+                  :disabled="isCheckingAi"
                   @click="handleStudyMode"
-                  class="mt-2 rounded-xl border border-[#2D6BE4] bg-white px-5 py-2 text-xs font-medium text-[#2D6BE4] transition hover:bg-sky-50 cursor-pointer"
+                  class="mt-2 rounded-xl border border-[#2D6BE4] bg-white px-5 py-2 text-xs font-medium text-[#2D6BE4] transition hover:bg-sky-50 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                 >
                   Lihat jawaban
                 </button>
@@ -394,11 +576,22 @@ async function handleContinue() {
               <div>
                 <button
                   type="button"
+                  data-testid="answer-evaluate-btn"
                   :disabled="isCheckingAi"
                   @click="handleContinue"
-                  class="rounded-xl bg-[#2D6BE4] px-7 py-2.5 text-sm font-medium text-white shadow-sm transition hover:bg-blue-700 disabled:opacity-60 cursor-pointer"
+                  class="inline-flex items-center justify-center gap-2 rounded-xl bg-[#2D6BE4] px-7 py-2.5 text-sm font-medium text-white shadow-sm transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-65 cursor-pointer"
                 >
-                  {{ isCheckingAi ? 'AI Memeriksa Jawaban...' : 'Periksa Jawaban (AI)' }}
+                  <span
+                    v-if="isCheckingAi"
+                    class="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-white/40 border-t-white"
+                  ></span>
+                  <span v-if="isCheckingAi" class="inline-flex items-center">
+                    <span>AI Sedang Memeriksa</span>
+                    <span class="ai-loading-dots" aria-hidden="true">
+                      <span class="ai-dot">.</span><span class="ai-dot">.</span><span class="ai-dot">.</span>
+                    </span>
+                  </span>
+                  <span v-else>Periksa Jawaban (AI)</span>
                 </button>
               </div>
             </div>
@@ -408,3 +601,46 @@ async function handleContinue() {
     </main>
   </div>
 </template>
+
+<style scoped>
+.ai-loading-dots {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 1px;
+}
+
+.ai-dot {
+  display: inline-block;
+  opacity: 0.2;
+  animation: equestCheckingDots 1.2s infinite ease-in-out;
+}
+
+.ai-dot:nth-child(1) {
+  animation-delay: 0s;
+}
+
+.ai-dot:nth-child(2) {
+  animation-delay: 0.2s;
+}
+
+.ai-dot:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+@keyframes equestCheckingDots {
+  0%,
+  20% {
+    opacity: 0.2;
+    transform: translateY(0);
+  }
+  50% {
+    opacity: 1;
+    transform: translateY(-2px);
+  }
+  80%,
+  100% {
+    opacity: 0.2;
+    transform: translateY(0);
+  }
+}
+</style>

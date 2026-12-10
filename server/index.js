@@ -502,61 +502,374 @@ ${formattedUserQuestionBlock}`,
   }
 })
 
-// 4. Evaluasi & Periksa Jawaban Siswa dengan AI
-app.post('/api/evaluate-answers', async (req, res) => {
+function handleOptionalAnswerFileUpload(req, res, next) {
+  const contentType = String(req.headers['content-type'] || '').toLowerCase()
+  if (!contentType.includes('multipart/form-data')) {
+    return next()
+  }
+  return handleAnalyzeFileUpload(req, res, next)
+}
+
+function parseAiEvaluationObjectSafely(rawText = '') {
+  const cleaned = String(rawText || '')
+    .replace(/```json/gi, '')
+    .replace(/```/g, '')
+    .trim()
+  if (!cleaned) return null
+
   try {
-    const { questions } = req.body || {}
-    if (!Array.isArray(questions) || questions.length === 0) {
-      return res.status(400).json({ message: 'Daftar soal dan jawaban tidak valid.' })
+    return parseAiJsonSafely(cleaned)
+  } catch (_) {
+    const firstBrace = cleaned.indexOf('{')
+    const lastBrace = cleaned.lastIndexOf('}')
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      try {
+        return parseAiJsonSafely(cleaned.slice(firstBrace, lastBrace + 1))
+      } catch (__) {
+        return null
+      }
+    }
+    const firstBracket = cleaned.indexOf('[')
+    const lastBracket = cleaned.lastIndexOf(']')
+    if (firstBracket !== -1 && lastBracket > firstBracket) {
+      try {
+        return parseAiJsonSafely(cleaned.slice(firstBracket, lastBracket + 1))
+      } catch (__) {
+        return null
+      }
+    }
+    return null
+  }
+}
+
+// 4. Evaluasi & Periksa Jawaban Siswa dengan Gemini AI (mendukung file PDF/Gambar/Teks & ketikan langsung)
+app.post('/api/evaluate-answers', handleOptionalAnswerFileUpload, async (req, res) => {
+  try {
+    const rawQuestions = req.body?.questions
+    let questions = []
+    if (typeof rawQuestions === 'string') {
+      try {
+        questions = JSON.parse(rawQuestions)
+      } catch (_) {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_QUESTIONS_PAYLOAD',
+          message: 'Format daftar soal tugas tidak valid.',
+        })
+      }
+    } else if (Array.isArray(rawQuestions)) {
+      questions = rawQuestions
     }
 
-    if (ai) {
-      try {
-        const qaSummary = questions
-          .map(
-            (q, i) =>
-              `${i + 1}. Soal: "${q.question}" | Kunci Referensi: "${q.correctAnswer}" | Jawaban Siswa: "${q.userAnswer}"`
-          )
-          .join('\n')
+    if (!Array.isArray(questions) || questions.length === 0) {
+      return res.status(400).json({
+        success: false,
+        code: 'EMPTY_QUESTIONS_LIST',
+        message: 'Daftar soal tugas tidak ditemukan. Silakan unggah soal terlebih dahulu.',
+      })
+    }
 
-        const prompt = `Kamu adalah pemeriksa jawaban yang adil, bijak, dan ramah di EQuest.
-Periksa apakah "Jawaban Siswa" sudah benar secara makna/konsep untuk masing-masing "Soal" (meskipun kata-katanya sedikit berbeda, huruf besar/kecil berbeda, atau sinonim yang setara, tetap anggap BENAR / true!). Jika jawaban kosong atau salah konsep, beri false dan tulis hint singkat yang sangat sederhana tanpa membocorkan jawaban langsung.
+    const taskId = req.body?.taskId ? String(req.body.taskId).trim() : null
+    const typedAnswerText = String(req.body?.typedAnswerText || '').trim()
+    const file = req.file || null
 
-Daftar Soal & Jawaban:
-${qaSummary}
+    let answerFileText = ''
+    let resolvedFileMime = null
 
-Kembalikan HANYA JSON Array murni tanpa markdown:
-[
-  { "id": 1, "isCorrect": true, "hint": "Jawabanmu sudah tepat!" }
-]`
+    if (file) {
+      if (!file.buffer || file.buffer.length === 0) {
+        return res.status(400).json({
+          success: false,
+          code: 'EMPTY_UPLOADED_FILE',
+          message: 'File jawaban yang diunggah kosong (0 byte). Silakan pilih file PDF atau gambar yang valid.',
+        })
+      }
 
-        const response = await generateWithGeminiCascade(prompt, 10000)
+      const ext = (path.extname(file.originalname || '') || '').trim().toLowerCase()
+      if (ext === '.txt' || String(file.mimetype || '').toLowerCase() === 'text/plain') {
+        answerFileText = file.buffer.toString('utf-8').trim()
+        if (!answerFileText) {
+          return res.status(400).json({
+            success: false,
+            code: 'EMPTY_UPLOADED_FILE',
+            message: 'File teks jawaban yang diunggah kosong. Silakan periksa kembali isi file.',
+          })
+        }
+      } else {
+        resolvedFileMime = resolveGeminiFileMimeType(file)
+        if (!resolvedFileMime) {
+          return res.status(400).json({
+            success: false,
+            code: 'UNSUPPORTED_FILE_TYPE',
+            message: 'Format file jawaban belum didukung. Gunakan PDF, JPG, atau PNG (maksimal 10 MB).',
+          })
+        }
+      }
+    }
 
-        if (response.text) {
-          const evalResults = parseAiJsonSafely(response.text)
-          if (Array.isArray(evalResults)) {
+    const normalizedQuestions = questions.map((q, idx) => ({
+      id: Number(q?.id) || idx + 1,
+      question: String(q?.question || '').trim(),
+      correctAnswer: String(q?.correctAnswer || '').trim(),
+      userAnswer: String(q?.userAnswer || '').trim(),
+    }))
+
+    const hasInlineTypedAnswers =
+      Boolean(typedAnswerText) ||
+      Boolean(answerFileText) ||
+      normalizedQuestions.some(
+        (q) => q.userAnswer && q.userAnswer !== '(Belum diisi)'
+      )
+
+    if (!file && !hasInlineTypedAnswers) {
+      return res.status(400).json({
+        success: false,
+        code: 'EMPTY_ANSWER_INPUT',
+        message: 'Unggah file jawaban atau ketik jawabanmu terlebih dahulu sebelum memeriksa.',
+      })
+    }
+
+    if (!ai) {
+      console.error('[Evaluate Answers Error] GEMINI_API_KEY belum terkonfigurasi di server:', {
+        taskId,
+        hasFile: Boolean(file),
+        fileName: file?.originalname || null,
+        mimeType: resolvedFileMime,
+      })
+      return res.status(503).json({
+        success: false,
+        code: 'GEMINI_API_KEY_MISSING',
+        message:
+          'Layanan pemeriksaan Gemini AI belum terkonfigurasi di server (GEMINI_API_KEY belum disetel). Hubungi pengelola untuk mengaktifkan layanan AI.',
+      })
+    }
+
+    const questionsBlock = normalizedQuestions
+      .map((q, idx) => {
+        const typedPart =
+          q.userAnswer && q.userAnswer !== '(Belum diisi)'
+            ? `\n   Jawaban Ketikan Siswa: ${q.userAnswer}`
+            : ''
+        return `${idx + 1}. [ID: ${q.id}]\n   Soal: ${q.question}\n   Kunci Referensi: ${q.correctAnswer}${typedPart}`
+      })
+      .join('\n\n')
+
+    const extraTextBlock = [
+      answerFileText ? `Isi Teks File Jawaban Siswa (${file?.originalname || 'file.txt'}):\n${answerFileText}` : '',
+      typedAnswerText ? `Catatan / Teks Jawaban Ketikan Siswa:\n${typedAnswerText}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n')
+
+    const fileInstruction =
+      file && resolvedFileMime
+        ? `Siswa mengunggah FILE JAWABAN (${resolvedFileMime}, nama: "${file.originalname || 'jawaban'}"). WAJIB baca isi dokumen/gambar terlampir secara teliti! Jangan menilai berdasarkan nama file.`
+        : answerFileText
+          ? `Siswa mengunggah file teks jawaban. WAJIB baca seluruh isi teks jawaban tersebut dan cocokkan terhadap setiap soal.`
+          : `Siswa mengirimkan jawaban ketikan langsung. Evaluasi jawaban ketikan siswa terhadap setiap soal di bawah.`
+
+    const promptText = `Kamu adalah guru pemeriksa jawaban yang objektif, teliti, dan jujur di EQuest.
+
+TUGAS UTAMA:
+${fileInstruction}
+Bandingkan jawaban AKTUAL siswa terhadap setiap SOAL TUGAS berikut ini secara matematis, logis, dan konseptual.
+
+DAFTAR SOAL TUGAS (${normalizedQuestions.length} soal):
+${questionsBlock}
+${extraTextBlock ? `\n${extraTextBlock}\n` : ''}
+ATURAN KETAT PEMERIKSAAN (WAJIB DIPATUHI):
+1. VALIDASI KESESUAIAN FILE/JAWABAN:
+   - Jika siswa mengunggah file tetapi isi file tersebut KOSONG, BURAM/TIDAK TERBACA, CORRUPT, atau TIDAK RELEVAN SAMA SEKALI dengan seluruh soal tugas di atas (misalnya gambar acak, struk belanja, halaman kosong, atau materi yang sama sekali berbeda tanpa satu pun jawaban untuk soal di atas), maka WAJIB kembalikan:
+     "isRelevantDocument": false, isi "unreadableReason" dalam Bahasa Indonesia yang jelas dan jujur menjelaskan mengapa file tidak dapat diperiksa atau tidak sesuai soal, dan "evaluations": [].
+2. JANGAN PERNAH MENGARANG ATAU MENYALIN KUNCI REFERENSI SEBAGAI JAWABAN SISWA:
+   - Field "extractedUserAnswer" HARUS berisi jawaban PERSIS yang benar-benar ditulis/terbaca dari file jawaban atau ketikan siswa untuk nomor soal tersebut.
+   - Jika file relevan tetapi ada nomor soal tertentu yang TIDAK dijawab siswa, isi "extractedUserAnswer": "(Tidak dijawab pada file)" dan WAJIB set "isCorrect": false.
+3. PENILAIAN OBJEKTIF & AKURAT:
+   - Periksa ulang perhitungan/konsep soal secara mandiri sebelum memutuskan benar/salah.
+   - Set "isCorrect": true HANYA jika jawaban aktual siswa benar secara hasil/konsep/makna (perbedaan penulisan kecil, huruf besar/kecil, atau sinonim yang benar tetap dihitung benar).
+   - Set "isCorrect": false jika hasil perhitungan salah, satuan/angka utama meleset, konsep keliru, tidak menjawab inti pertanyaan, atau kosong. JANGAN pernah meloloskan jawaban salah menjadi benar!
+4. KELENGKAPAN HASIL PER NOMOR SOAL:
+   - Kembalikan 1 objek evaluasi untuk SETIAP nomor soal (tepat ${normalizedQuestions.length} item dengan "id" yang persis sama seperti [ID: ...]).
+   - "correctAnswer": Jawaban benar yang akurat dan lengkap sesuai perhitungan/konsep soal.
+   - "aiExplanation": Penjelasan Bahasa Indonesia yang jelas dan spesifik membandingkan jawaban siswa dengan penyelesaian yang benar (jika salah, jelaskan letak kesalahannya dan langkah singkat menuju jawaban benar; jika benar, jelaskan singkat mengapa jawaban siswa sudah tepat). Gunakan \\( ... \\) untuk rumus sebaris jika perlu, jangan tinggalkan tanda $ yatim.
+   - "hint": 1 kalimat ringkas petunjuk perbaikan (jika salah) atau apresiasi singkat (jika benar).
+
+Kembalikan HANYA JSON Object murni (tanpa markdown \`\`\`json):
+{
+  "isRelevantDocument": true,
+  "documentSummary": "Ringkasan singkat isi jawaban siswa yang terbaca",
+  "unreadableReason": "",
+  "evaluations": [
+    {
+      "id": 1,
+      "extractedUserAnswer": "Jawaban persis siswa untuk soal 1",
+      "isCorrect": true,
+      "correctAnswer": "Jawaban benar soal 1",
+      "aiExplanation": "Penjelasan AI yang spesifik membandingkan jawaban siswa dengan soal 1",
+      "hint": "Ringkasan feedback 1 kalimat"
+    }
+  ]
+}`
+
+    const contents = [{ text: promptText }]
+    if (file && resolvedFileMime) {
+      contents.push({
+        inlineData: {
+          data: file.buffer.toString('base64'),
+          mimeType: resolvedFileMime,
+        },
+      })
+    }
+
+    let lastAiFailureStatus = 503
+    let lastAiFailureCode = 'AI_EVALUATION_UNAVAILABLE'
+    let lastAiFailureMessage = ''
+
+    try {
+      const response = await generateWithGeminiCascade(
+        contents,
+        file && resolvedFileMime ? 55000 : 25000
+      )
+
+      const parsed = parseAiEvaluationObjectSafely(response.text || '')
+
+      if (parsed && !Array.isArray(parsed) && typeof parsed === 'object') {
+        if (parsed.isRelevantDocument === false) {
+          return res.status(422).json({
+            success: false,
+            code: 'IRRELEVANT_OR_INVALID_ANSWER_FILE',
+            message:
+              String(parsed.unreadableReason || '').trim() ||
+              'Isi file yang diunggah tidak sesuai dengan soal tugas atau tidak memuat jawaban yang terbaca jelas. Silakan unggah file jawaban yang sesuai.',
+          })
+        }
+
+        const rawEvaluations = Array.isArray(parsed.evaluations) ? parsed.evaluations : []
+        if (rawEvaluations.length > 0) {
+          const mappedEvaluations = normalizedQuestions.map((q, idx) => {
+            const found =
+              rawEvaluations.find((ev) => Number(ev?.id) === Number(q.id)) ||
+              (rawEvaluations.length === normalizedQuestions.length ? rawEvaluations[idx] : null)
+
+            if (!found || typeof found.isCorrect !== 'boolean') {
+              return null
+            }
+
+            const extractedAnswer = String(
+              found.extractedUserAnswer ?? found.userAnswer ?? ''
+            ).trim()
+
+            return {
+              id: q.id,
+              extractedUserAnswer: extractedAnswer || q.userAnswer || '(Tidak dijawab pada file)',
+              isCorrect: Boolean(found.isCorrect),
+              correctAnswer: String(found.correctAnswer || '').trim() || q.correctAnswer,
+              aiExplanation: String(found.aiExplanation || found.explanation || '').trim(),
+              hint:
+                String(found.hint || '').trim() ||
+                (found.isCorrect
+                  ? 'Jawabanmu sudah tepat!'
+                  : 'Jawaban belum tepat. Periksa penjelasan AI dan coba perbaiki.'),
+            }
+          })
+
+          if (mappedEvaluations.every(Boolean)) {
+            const allUnansweredFromFile =
+              Boolean(file) &&
+              mappedEvaluations.every((ev) =>
+                /^\(tidak dijawab|^\(belum diisi|^-$|^kosong$/i.test(
+                  String(ev.extractedUserAnswer || '').trim()
+                )
+              )
+
+            if (allUnansweredFromFile) {
+              return res.status(422).json({
+                success: false,
+                code: 'IRRELEVANT_OR_INVALID_ANSWER_FILE',
+                message:
+                  'Tidak ditemukan jawaban yang sesuai dengan soal tugas di dalam file yang diunggah. Pastikan file berisi jawaban yang terbaca jelas.',
+              })
+            }
+
             return res.json({
               success: true,
               source: 'gemini-live',
               model: response.model,
-              evaluations: evalResults,
+              taskId,
+              fileName: file?.originalname || null,
+              documentSummary: String(parsed.documentSummary || '').trim(),
+              evaluations: mappedEvaluations,
             })
           }
         }
-      } catch (err) {
-        console.warn('Evaluate answers AI fallback:', err.message)
+      }
+
+      lastAiFailureStatus = 422
+      lastAiFailureCode = 'AI_EVALUATION_INCOMPLETE'
+      lastAiFailureMessage =
+        'AI tidak dapat memastikan hasil pemeriksaan dari file jawaban yang diunggah. Pastikan isi dokumen terbaca jelas dan sesuai dengan soal, lalu coba lagi.'
+      console.warn('[Evaluate Answers Warning] Respons Gemini tidak valid/lengkap:', {
+        taskId,
+        model: response.model,
+        fileName: file?.originalname || null,
+        previewLength: (response.text || '').length,
+      })
+    } catch (aiErr) {
+      const errMsg = String(aiErr?.message || aiErr || '')
+      console.error('[Evaluate Answers Error] Gemini gagal memeriksa jawaban:', {
+        taskId,
+        fileName: file?.originalname || null,
+        mimeType: resolvedFileMime,
+        sizeKB: file ? Math.round(file.size / 1024) : 0,
+        message: errMsg.slice(0, 240),
+      })
+
+      if (
+        errMsg.includes('INVALID_ARGUMENT') ||
+        errMsg.includes('Unable to process input') ||
+        errMsg.includes('corrupted') ||
+        errMsg.includes('malformed') ||
+        errMsg.includes('no pages')
+      ) {
+        lastAiFailureStatus = 422
+        lastAiFailureCode = 'UNREADABLE_UPLOADED_FILE'
+        lastAiFailureMessage =
+          'File jawaban PDF atau gambar tidak dapat dibaca (rusak, terproteksi password, atau tidak valid). Silakan unggah file jawaban yang utuh.'
+      } else if (errMsg.includes('Timeout') || errMsg.includes('Waktu permintaan AI habis')) {
+        lastAiFailureStatus = 504
+        lastAiFailureCode = 'AI_EVALUATION_TIMEOUT'
+        lastAiFailureMessage =
+          'Waktu pemeriksaan AI habis karena dokumen cukup padat. Silakan coba klik Periksa Jawaban sekali lagi.'
+      } else if (errMsg.includes('429') || errMsg.includes('RESOURCE_EXHAUSTED')) {
+        lastAiFailureStatus = 429
+        lastAiFailureCode = 'AI_QUOTA_EXCEEDED'
+        lastAiFailureMessage =
+          'Kuota permintaan Gemini AI sedang penuh sementara. Tunggu beberapa detik lalu coba periksa kembali.'
+      } else if (
+        errMsg.includes('API_KEY_INVALID') ||
+        errMsg.includes('403') ||
+        errMsg.includes('PERMISSION_DENIED')
+      ) {
+        lastAiFailureStatus = 503
+        lastAiFailureCode = 'GEMINI_API_KEY_INVALID'
+        lastAiFailureMessage =
+          'Konfigurasi GEMINI_API_KEY pada server tidak valid atau ditolak oleh layanan AI.'
       }
     }
 
-    res.json({
-      success: true,
-      source: 'local-evaluator',
-      evaluations: null,
+    return res.status(lastAiFailureStatus).json({
+      success: false,
+      code: lastAiFailureCode,
+      message:
+        lastAiFailureMessage ||
+        'Gagal memeriksa jawaban dengan Gemini AI. Silakan coba beberapa saat lagi.',
     })
   } catch (error) {
+    console.error('[Evaluate Answers Unhandled Error]:', error?.message || error)
     res.status(500).json({
       success: false,
-      message: error.message,
+      code: 'EVALUATE_INTERNAL_ERROR',
+      message: 'Terjadi kesalahan server saat memeriksa jawaban.',
     })
   }
 })
