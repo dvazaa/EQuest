@@ -7,7 +7,13 @@ import crypto from 'crypto'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import { GoogleGenAI } from '@google/genai'
-import getDbPool, { ensureDatabaseSchema, testDbConnection } from './config/database.js'
+import getDbPool, {
+  ensureDatabaseSchema,
+  getDbConnectionConfig,
+  getSafeConnectionDiagnostics,
+  isRailwayEnvironment,
+  testDbConnection,
+} from './config/database.js'
 import authRoutes from './routes/authRoutes.js'
 import paymentRoutes from './routes/paymentRoutes.js'
 import { verifyAuthToken, getOptionalAuthUser } from './middleware/authMiddleware.js'
@@ -37,6 +43,7 @@ dotenv.config({ path: path.join(__dirname, '.env') })
 
 const app = express()
 const PORT = Number(process.env.PORT) || 3000
+const HOST = (process.env.HOST || '0.0.0.0').trim()
 const NODE_ENV = (process.env.NODE_ENV || 'development').trim().toLowerCase()
 
 const GEMINI_MODEL = 'gemini-3.5-flash-lite'
@@ -1203,16 +1210,26 @@ async function startServer() {
   try {
     await ensureDatabaseSchema()
     await ensureDemoUserInDb()
-    app.listen(PORT, () => {
+    const diag = getSafeConnectionDiagnostics(getDbConnectionConfig())
+    app.listen(PORT, HOST, () => {
       console.log(
-        `Backend EQuest aktif di http://localhost:${PORT} (Storage: MySQL ${process.env.DB_NAME || 'equest_db'} | Model: ${GEMINI_MODEL})`
+        `Backend EQuest aktif di http://${HOST}:${PORT} (Env: ${diag.environment} | Storage: MySQL ${diag.host}:${diag.port}/${diag.database} | Model: ${GEMINI_MODEL})`
       )
     })
   } catch (err) {
-    console.error(
-      'GAGAL terhubung ke MySQL saat menyalakan backend EQuest. Pastikan MySQL Laragon / MariaDB sudah aktif!',
-      err.message
-    )
+    const diag = getSafeConnectionDiagnostics(getDbConnectionConfig())
+    const guidance = isRailwayEnvironment()
+      ? 'Periksa Railway Variables pada service backend (khususnya DB_HOST=${{MySQL.MYSQLHOST}}, DB_PORT=${{MySQL.MYSQLPORT}}, DB_USER=${{MySQL.MYSQLUSER}}, DB_PASSWORD=${{MySQL.MYSQLPASSWORD}}, dan DB_NAME=${{MySQL.MYSQLDATABASE}}) serta pastikan nama service MySQL sama persis.'
+      : 'Pastikan MySQL Laragon / MariaDB lokal sudah aktif dan konfigurasi server/.env sudah sesuai.'
+
+    console.error('[EQuest Startup Error] Gagal menghubungkan backend ke MySQL:', {
+      errorCode: err?.code || 'UNKNOWN',
+      errno: err?.errno ?? null,
+      sqlState: err?.sqlState || null,
+      errorMessage: err?.message || String(err),
+      connection: diag,
+      hint: guidance,
+    })
     process.exit(1)
   }
 }
