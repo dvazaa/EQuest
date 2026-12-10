@@ -9,10 +9,10 @@ import {
   saveUserTasks,
   getUserStats,
   saveUserStats,
-  buildQuestionsFromText,
-  generateQuestionObject,
-  DEFAULT_DATABASE_QUESTIONS,
 } from '../utils/equestState'
+
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+const ALLOWED_EXTENSIONS = new Set(['pdf', 'png', 'jpg', 'jpeg', 'webp', 'txt'])
 
 const router = useRouter()
 const fileInput = ref(null)
@@ -23,44 +23,68 @@ const isAnalyzing = ref(false)
 const errorMessage = ref('')
 
 function triggerFileInput() {
+  if (isAnalyzing.value) return
   fileInput.value?.click()
+}
+
+function acceptIncomingFile(file) {
+  if (!file) return
+  errorMessage.value = ''
+
+  const ext = (file.name.split('.').pop() || '').trim().toLowerCase()
+  if (!ALLOWED_EXTENSIONS.has(ext)) {
+    errorMessage.value = 'Format file belum didukung. Gunakan file PDF, JPG, atau PNG.'
+    if (fileInput.value) fileInput.value.value = ''
+    return
+  }
+
+  if (file.size > MAX_UPLOAD_BYTES) {
+    errorMessage.value = 'Ukuran file melebihi batas maksimal 10 MB. Pilih file yang lebih kecil.'
+    if (fileInput.value) fileInput.value.value = ''
+    return
+  }
+
+  if (file.size === 0) {
+    errorMessage.value = 'File yang dipilih kosong (0 KB). Periksa kembali file soal kamu.'
+    if (fileInput.value) fileInput.value.value = ''
+    return
+  }
+
+  selectedFile.value = {
+    name: file.name,
+    size: Math.max(1, Math.round(file.size / 1024)) + ' KB',
+    type: ext.toUpperCase() || 'PDF',
+    raw: file,
+  }
+  isUploaded.value = true
 }
 
 function handleFileChange(event) {
   const file = event.target.files?.[0]
-  if (file) {
-    selectedFile.value = {
-      name: file.name,
-      size: Math.max(1, Math.round(file.size / 1024)) + ' KB',
-      type: file.name.split('.').pop()?.toUpperCase() || 'PDF',
-      raw: file,
-    }
-    isUploaded.value = true
-  }
+  acceptIncomingFile(file)
 }
 
 function handleDrop(event) {
   event.preventDefault()
+  if (isAnalyzing.value) return
   const file = event.dataTransfer?.files?.[0]
-  if (file) {
-    selectedFile.value = {
-      name: file.name,
-      size: Math.max(1, Math.round(file.size / 1024)) + ' KB',
-      type: file.name.split('.').pop()?.toUpperCase() || 'PDF',
-      raw: file,
-    }
-    isUploaded.value = true
-  }
+  acceptIncomingFile(file)
 }
 
 function handleReset() {
+  if (isAnalyzing.value) return
   selectedFile.value = null
   isUploaded.value = false
   questionText.value = ''
   errorMessage.value = ''
+  if (fileInput.value) {
+    fileInput.value.value = ''
+  }
 }
 
 async function handleContinue() {
+  if (isAnalyzing.value) return
+
   const user = getCurrentUser()
   if (!user?.email) {
     router.push('/login')
@@ -68,7 +92,7 @@ async function handleContinue() {
   }
 
   const trimmedText = questionText.value.trim()
-  if (!selectedFile.value && !trimmedText) {
+  if (!selectedFile.value?.raw && !trimmedText) {
     errorMessage.value = 'Silakan unggah file soal atau ketik teks soal terlebih dahulu.'
     return
   }
@@ -76,26 +100,30 @@ async function handleContinue() {
   errorMessage.value = ''
   isAnalyzing.value = true
 
-  let extractedText = trimmedText
-  // Jika pengguna mengunggah file .txt, baca isi teksnya secara langsung
-  if (!extractedText && selectedFile.value?.raw && selectedFile.value.name.toLowerCase().endsWith('.txt')) {
-    try {
-      extractedText = (await selectedFile.value.raw.text()).trim()
-    } catch (_) {
-      // Abaikan jika gagal membaca teks
+  try {
+    let extractedText = trimmedText
+    // Jika pengguna mengunggah file .txt, baca isi teksnya untuk dikirim ke analisis Gemini AI
+    if (
+      !extractedText &&
+      selectedFile.value?.raw &&
+      selectedFile.value.name.toLowerCase().endsWith('.txt')
+    ) {
+      try {
+        extractedText = (await selectedFile.value.raw.text()).trim()
+      } catch (_) {
+        // Lanjutkan pengiriman file ke server bila pembacaan lokal gagal
+      }
     }
-  }
 
-  // Bangun daftar soal awal dari teks pengguna menggunakan parser terstruktur anti-pemecahan kalimat
-  let taskQuestions = extractedText ? buildQuestionsFromText(extractedText) : []
-  let analyzeErrorMsg = ''
+    let taskQuestions = []
+    let analyzeErrorMsg = ''
 
-  // Hubungi backend AI (/api/analyze) untuk ekstraksi teks/gambar/PDF & analisis soal utuh
-  if (extractedText || selectedFile.value?.raw) {
+    // Hubungi backend AI (/api/analyze) untuk ekstraksi dokumen PDF/gambar & analisis soal oleh Gemini AI sungguhan
+    const controller = new AbortController()
+    const timeoutMs = selectedFile.value?.raw ? 90000 : 45000
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+
     try {
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), 25000)
-
       const formData = new FormData()
       if (extractedText) formData.append('questionText', extractedText)
       if (selectedFile.value?.raw) formData.append('file', selectedFile.value.raw)
@@ -105,89 +133,92 @@ async function handleContinue() {
         body: formData,
         signal: controller.signal,
       })
-      clearTimeout(timer)
 
-      if (res.ok) {
-        const data = await res.json()
-        if (Array.isArray(data.questions) && data.questions.length > 0) {
-          taskQuestions = data.questions
-        } else if (Array.isArray(data.segmentedTexts) && data.segmentedTexts.length > 0) {
-          taskQuestions = data.segmentedTexts.map((seg, idx) => generateQuestionObject(seg, idx))
-        }
+      const payload = await res.json().catch(() => ({}))
+      if (res.ok && payload?.success !== false && Array.isArray(payload.questions) && payload.questions.length > 0) {
+        taskQuestions = payload.questions
       } else {
-        const errPayload = await res.json().catch(() => ({}))
-        analyzeErrorMsg = errPayload?.message || ''
+        analyzeErrorMsg =
+          payload?.message ||
+          `Server gagal memproses soal dengan AI (HTTP ${res.status}). Silakan coba lagi.`
       }
-    } catch (_) {
-      // Jika teks tersedia, gunakan hasil buildQuestionsFromText lokal yang mengikuti aturan segmentasi yang sama
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        analyzeErrorMsg =
+          'Waktu analisis AI habis karena dokumen cukup besar atau layanan AI sedang padat. Silakan klik Lanjutkan sekali lagi atau unggah potongan halaman soal.'
+      } else {
+        analyzeErrorMsg =
+          'Tidak dapat terhubung ke server analisis AI EQuest. Pastikan koneksi internet dan server backend aktif.'
+      }
+    } finally {
+      clearTimeout(timer)
     }
-  }
 
-  // Jika pengguna mengunggah gambar/PDF tanpa teks ketikan tetapi ekstraksi AI gagal, tampilkan pesan error yang jujur (jangan suntikkan 10 soal dummy!)
-  if (taskQuestions.length === 0) {
-    if (!extractedText && selectedFile.value?.raw) {
-      isAnalyzing.value = false
+    // Jangan pernah menggunakan mode simulasi atau soal dummy — tampilkan pesan error yang jelas
+    if (taskQuestions.length === 0) {
       errorMessage.value =
         analyzeErrorMsg ||
-        'Gagal mengekstrak teks soal dari file yang diunggah. Pastikan server AI aktif atau tempelkan teks soal pada kolom di bawah.'
+        'Gagal menganalisis soal dari file yang diunggah. Pastikan isi PDF/gambar terbaca jelas dan layanan Gemini AI aktif.'
       return
     }
-    taskQuestions = JSON.parse(JSON.stringify(DEFAULT_DATABASE_QUESTIONS))
+
+    const email = user.email
+    const existingTasks = getUserTasks(email)
+
+    const newTaskId = Date.now()
+    const singleLinePreview = (taskQuestions[0]?.question || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    const shortTitle =
+      extractedText || singleLinePreview
+        ? `Soal: ${singleLinePreview.slice(0, 38) || 'Latihan'}${singleLinePreview.length > 38 ? '...' : ''}`
+        : null
+    const fileName = selectedFile.value?.name || shortTitle || 'soal_latihan.pdf'
+    const fileType = selectedFile.value?.type || (extractedText ? 'TEKS' : 'PDF')
+    const fileSize =
+      selectedFile.value?.size ||
+      `${Math.max(1, Math.ceil((extractedText.length || 500) / 1024))} KB`
+
+    const newTask = {
+      id: newTaskId,
+      name: fileName,
+      fileName: fileName,
+      fileSize: fileSize,
+      fileType: fileType,
+      rawQuestionText:
+        extractedText || taskQuestions.map((q, i) => `${i + 1}. ${q.question}`).join('\n\n'),
+      questionCount: taskQuestions.length,
+      uploadDate: new Date().toLocaleDateString('id-ID', {
+        day: 'numeric',
+        month: 'short',
+        year: 'numeric',
+      }),
+      status: 'Sedang Dikerjakan',
+      remainingAttempts: 2,
+      questions: taskQuestions,
+      userScore: 0,
+    }
+
+    existingTasks.unshift(newTask)
+    saveUserTasks(email, existingTasks)
+
+    // Update statistik unggahan berkas & streak aktif pengguna ini
+    const stats = getUserStats(email)
+    stats.filesUploaded = (stats.filesUploaded || 0) + 1
+    stats.activityMonth = (stats.activityMonth || 0) + 1
+    if ((stats.streak || 0) === 0) {
+      stats.streak = 1
+    }
+    saveUserStats(email, stats)
+
+    // Arahkan ke halaman pengerjaan & pemeriksaan jawaban hasil analisis AI
+    await router.push({
+      path: '/answer-upload',
+      query: { taskId: newTaskId },
+    })
+  } finally {
+    isAnalyzing.value = false
   }
-
-  const email = user.email
-  const existingTasks = getUserTasks(email)
-
-  const newTaskId = Date.now()
-  const singleLinePreview = (taskQuestions[0]?.question || '')
-    .replace(/\s+/g, ' ')
-    .trim()
-  const shortTitle =
-    extractedText || singleLinePreview
-      ? `Soal: ${singleLinePreview.slice(0, 38) || 'Latihan'}${singleLinePreview.length > 38 ? '...' : ''}`
-      : null
-  const fileName = selectedFile.value?.name || shortTitle || 'soal_latihan.pdf'
-  const fileType = selectedFile.value?.type || (extractedText ? 'TEKS' : 'PDF')
-  const fileSize = selectedFile.value?.size || `${Math.max(1, Math.ceil((extractedText.length || 500) / 1024))} KB`
-
-  const newTask = {
-    id: newTaskId,
-    name: fileName,
-    fileName: fileName,
-    fileSize: fileSize,
-    fileType: fileType,
-    rawQuestionText: extractedText,
-    questionCount: taskQuestions.length,
-    uploadDate: new Date().toLocaleDateString('id-ID', {
-      day: 'numeric',
-      month: 'short',
-      year: 'numeric',
-    }),
-    status: 'Sedang Dikerjakan',
-    remainingAttempts: 2,
-    questions: taskQuestions,
-    userScore: 0,
-  }
-
-  existingTasks.unshift(newTask)
-  saveUserTasks(email, existingTasks)
-
-  // Update statistik unggahan berkas & streak aktif pengguna ini
-  const stats = getUserStats(email)
-  stats.filesUploaded = (stats.filesUploaded || 0) + 1
-  stats.activityMonth = (stats.activityMonth || 0) + 1
-  if ((stats.streak || 0) === 0) {
-    stats.streak = 1
-  }
-  saveUserStats(email, stats)
-
-  isAnalyzing.value = false
-
-  // Arahkan ke Desktop - 6 (Upload Jawaban)
-  router.push({
-    path: '/answer-upload',
-    query: { taskId: newTaskId },
-  })
 }
 </script>
 
@@ -236,7 +267,11 @@ async function handleContinue() {
                   Soal Berhasil Diunggah
                 </h2>
                 <p class="mt-1 text-xs text-slate-500 sm:text-sm">
-                  File kamu siap diperiksa
+                  {{
+                    isAnalyzing
+                      ? 'AI EQuest sedang membaca dokumen dan menganalisis soal kamu...'
+                      : 'File kamu siap diperiksa'
+                  }}
                 </p>
               </div>
 
@@ -260,21 +295,57 @@ async function handleContinue() {
                 </div>
               </div>
 
+              <!-- Indikator Proses Analisis AI -->
+              <div
+                v-if="isAnalyzing"
+                data-testid="upload-analyzing-banner"
+                class="flex items-center gap-3 rounded-2xl border border-[#B8DCFA] bg-[#F4FAFF] px-4 py-3 text-xs font-medium text-[#0A2540] sm:text-sm"
+              >
+                <span
+                  class="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-[#93C5FD] border-t-[#2D6BE4]"
+                ></span>
+                <span>
+                  Mengekstrak isi soal &amp; menyusun pembahasan AI... Mohon tunggu beberapa detik.
+                </span>
+              </div>
+
+              <!-- Pesan Error yang Jelas bila Ekstraksi / Koneksi Gagal -->
+              <p
+                v-if="errorMessage"
+                data-testid="upload-error-banner"
+                class="rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-600 sm:text-sm"
+              >
+                ⚠️ {{ errorMessage }}
+              </p>
+
               <!-- Tombol Aksi -->
               <div class="flex flex-wrap justify-end gap-3 pt-4 sm:gap-4">
                 <button
                   type="button"
+                  :disabled="isAnalyzing"
                   @click="handleReset"
-                  class="rounded-xl border border-[#2D6BE4] bg-white px-6 py-2.5 text-sm font-medium text-[#2D6BE4] transition hover:bg-sky-50 cursor-pointer"
+                  class="rounded-xl border border-[#2D6BE4] bg-white px-6 py-2.5 text-sm font-medium text-[#2D6BE4] transition hover:bg-sky-50 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                 >
                   Kembali
                 </button>
                 <button
                   type="button"
+                  data-testid="upload-continue-btn"
+                  :disabled="isAnalyzing"
                   @click="handleContinue"
-                  class="rounded-xl bg-[#2D6BE4] px-7 py-2.5 text-sm font-medium text-white shadow-sm transition hover:bg-blue-700 cursor-pointer"
+                  class="inline-flex items-center justify-center gap-2 rounded-xl bg-[#2D6BE4] px-7 py-2.5 text-sm font-medium text-white shadow-sm transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-65 cursor-pointer"
                 >
-                  Lanjutkan
+                  <span
+                    v-if="isAnalyzing"
+                    class="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-white/40 border-t-white"
+                  ></span>
+                  <span v-if="isAnalyzing" class="inline-flex items-center">
+                    <span>AI Sedang Menganalisis</span>
+                    <span class="ai-loading-dots" aria-hidden="true">
+                      <span class="ai-dot">.</span><span class="ai-dot">.</span><span class="ai-dot">.</span>
+                    </span>
+                  </span>
+                  <span v-else>Lanjutkan</span>
                 </button>
               </div>
             </div>
@@ -352,14 +423,24 @@ async function handleContinue() {
                   type="button"
                   :disabled="isAnalyzing"
                   @click="handleContinue"
-                  class="rounded-xl px-7 py-2.5 text-sm font-medium text-white transition shadow-sm"
+                  class="inline-flex items-center justify-center gap-2 rounded-xl px-7 py-2.5 text-sm font-medium text-white transition shadow-sm disabled:cursor-not-allowed disabled:opacity-65"
                   :class="
                     selectedFile || questionText.trim()
                       ? 'bg-[#2D6BE4] hover:bg-blue-700 cursor-pointer'
                       : 'bg-[#A3C4F3] cursor-pointer hover:bg-[#2D6BE4]'
                   "
                 >
-                  {{ isAnalyzing ? 'Memproses Soal...' : 'Lanjutkan' }}
+                  <span
+                    v-if="isAnalyzing"
+                    class="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-white/40 border-t-white"
+                  ></span>
+                  <span v-if="isAnalyzing" class="inline-flex items-center">
+                    <span>AI Sedang Menganalisis</span>
+                    <span class="ai-loading-dots" aria-hidden="true">
+                      <span class="ai-dot">.</span><span class="ai-dot">.</span><span class="ai-dot">.</span>
+                    </span>
+                  </span>
+                  <span v-else>Lanjutkan</span>
                 </button>
               </div>
             </div>
@@ -369,3 +450,46 @@ async function handleContinue() {
     </main>
   </div>
 </template>
+
+<style scoped>
+.ai-loading-dots {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 1px;
+}
+
+.ai-dot {
+  display: inline-block;
+  opacity: 0.2;
+  animation: equestAnalyzingDots 1.2s infinite ease-in-out;
+}
+
+.ai-dot:nth-child(1) {
+  animation-delay: 0s;
+}
+
+.ai-dot:nth-child(2) {
+  animation-delay: 0.2s;
+}
+
+.ai-dot:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+@keyframes equestAnalyzingDots {
+  0%,
+  20% {
+    opacity: 0.2;
+    transform: translateY(0);
+  }
+  50% {
+    opacity: 1;
+    transform: translateY(-2px);
+  }
+  80%,
+  100% {
+    opacity: 0.2;
+    transform: translateY(0);
+  }
+}
+</style>

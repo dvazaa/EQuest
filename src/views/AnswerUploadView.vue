@@ -14,7 +14,7 @@ import {
 
 const router = useRouter()
 const route = useRoute()
-const taskId = route.query.taskId || '1'
+const taskId = route.query.taskId || route.query.id || '1'
 
 const fileInput = ref(null)
 const selectedFile = ref(null)

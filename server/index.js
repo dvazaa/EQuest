@@ -144,6 +144,18 @@ async function generateWithGeminiCascade(contents, perModelTimeoutMs = 12000) {
     } catch (err) {
       lastError = err
       const msg = String(err?.message || '')
+      const isInvalidFileInput =
+        msg.includes('INVALID_ARGUMENT') &&
+        (msg.includes('Unable to process input') ||
+          msg.includes('corrupted') ||
+          msg.includes('malformed') ||
+          msg.includes('no pages'))
+      const isInvalidApiKey =
+        msg.includes('API_KEY_INVALID') ||
+        (msg.includes('PERMISSION_DENIED') && msg.toLowerCase().includes('api key'))
+      if (isInvalidFileInput || isInvalidApiKey) {
+        throw err
+      }
       console.warn(`Gemini model ${modelName} gagal (${msg}), mencoba model cadangan...`)
       if (idx + 1 < GEMINI_FALLBACK_MODELS.length && (msg.includes('503') || msg.includes('UNAVAILABLE'))) {
         await new Promise((resolve) => setTimeout(resolve, 1100))
@@ -206,39 +218,135 @@ app.get('/api/test-gemini', async (req, res) => {
   }
 })
 
+const SUPPORTED_GEMINI_MIME_TYPES = new Set([
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+])
+
+function resolveGeminiFileMimeType(file) {
+  if (!file) return null
+  const rawMime = String(file.mimetype || '')
+    .trim()
+    .toLowerCase()
+  const ext = (path.extname(file.originalname || '') || '').trim().toLowerCase()
+
+  if (rawMime === 'image/jpg') return 'image/jpeg'
+  if (rawMime === 'application/x-pdf') return 'application/pdf'
+  if (SUPPORTED_GEMINI_MIME_TYPES.has(rawMime)) return rawMime
+
+  if (ext === '.pdf') return 'application/pdf'
+  if (ext === '.png') return 'image/png'
+  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg'
+  if (ext === '.webp') return 'image/webp'
+  return null
+}
+
+function handleAnalyzeFileUpload(req, res, next) {
+  upload.single('file')(req, res, (err) => {
+    if (!err) return next()
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      return res.status(413).json({
+        success: false,
+        code: 'FILE_TOO_LARGE',
+        message: 'Ukuran file melebihi batas maksimal 10 MB. Silakan unggah file yang lebih kecil.',
+      })
+    }
+    return res.status(400).json({
+      success: false,
+      code: 'FILE_UPLOAD_ERROR',
+      message: `Gagal membaca file yang diunggah: ${err.message || 'format multipart tidak valid'}.`,
+    })
+  })
+}
+
 // 3. Analisis Soal (Ekstraksi Soal & Pembahasan Sederhana dengan Aturan Ketat Anti-Pemecahan Kalimat)
-app.post('/api/analyze', upload.single('file'), async (req, res) => {
+app.post('/api/analyze', handleAnalyzeFileUpload, async (req, res) => {
   try {
-    const questionText = req.body.questionText?.trim()
+    let questionText = req.body?.questionText?.trim() || ''
     const file = req.file
 
     if (!file && !questionText) {
       return res.status(400).json({
+        success: false,
+        code: 'EMPTY_QUESTION_INPUT',
         message: 'Masukkan teks soal atau unggah file soal.',
+      })
+    }
+
+    let resolvedFileMime = null
+    if (file) {
+      if (!file.buffer || file.buffer.length === 0) {
+        return res.status(400).json({
+          success: false,
+          code: 'EMPTY_UPLOADED_FILE',
+          message: 'File soal yang diunggah kosong (0 byte). Silakan pilih file PDF atau gambar yang valid.',
+        })
+      }
+
+      const ext = (path.extname(file.originalname || '') || '').trim().toLowerCase()
+      if (ext === '.txt' || String(file.mimetype || '').toLowerCase() === 'text/plain') {
+        if (!questionText) {
+          questionText = file.buffer.toString('utf-8').trim()
+        }
+        if (!questionText) {
+          return res.status(400).json({
+            success: false,
+            code: 'EMPTY_UPLOADED_FILE',
+            message: 'File teks yang diunggah tidak berisi soal. Silakan periksa kembali isi file.',
+          })
+        }
+      } else {
+        resolvedFileMime = resolveGeminiFileMimeType(file)
+        if (!resolvedFileMime) {
+          return res.status(400).json({
+            success: false,
+            code: 'UNSUPPORTED_FILE_TYPE',
+            message: 'Format file belum didukung. Unggah dokumen PDF, JPG, atau PNG (maksimal 10 MB).',
+          })
+        }
+      }
+    }
+
+    if (!ai) {
+      console.error('[Analyze Soal Error] GEMINI_API_KEY belum terkonfigurasi di server:', {
+        hasFile: Boolean(file),
+        fileName: file?.originalname || null,
+        mimeType: resolvedFileMime,
+      })
+      return res.status(503).json({
+        success: false,
+        code: 'GEMINI_API_KEY_MISSING',
+        message:
+          'Layanan analisis Gemini AI belum terkonfigurasi di server (GEMINI_API_KEY belum disetel). Hubungi pengelola untuk mengaktifkan layanan AI.',
       })
     }
 
     const preSegmented = questionText ? segmentQuestionsFromText(questionText) : []
 
-    if (ai) {
-      try {
-        const expectedCountHint =
-          preSegmented.length === 1
-            ? `\nINSTRUKSI JUMLAH OBJEK: Teks masukan pengguna ini adalah TEPAT 1 SOAL UTUH. Kembalikan array JSON berisi TEPAT 1 objek soal saja (jangan dipecah menjadi beberapa objek!).`
-            : preSegmented.length > 1
-              ? `\nINSTRUKSI JUMLAH OBJEK: Teks masukan pengguna ini terdiri dari TEPAT ${preSegmented.length} NOMOR SOAL BERBEDA ([SOAL 1] s/d [SOAL ${preSegmented.length}]). Kembalikan array JSON berisi TEPAT ${preSegmented.length} objek soal (1 objek lengkap untuk masing-masing nomor soal, JANGAN menggabungkan nomor soal yang berbeda ke dalam 1 objek!).`
-              : ''
+    let lastAiFailureStatus = 503
+    let lastAiFailureCode = 'AI_EXTRACTION_UNAVAILABLE'
+    let lastAiFailureMessage = ''
 
-        const formattedUserQuestionBlock = questionText
-          ? preSegmented.length > 1
-            ? `Daftar Soal Pengguna (${preSegmented.length} Soal Berbeda):\n` +
-              preSegmented.map((seg, idx) => `[SOAL ${idx + 1}]\n${seg}`).join('\n\n')
-            : `Teks Soal Pengguna (1 Soal Utuh):\n${preSegmented[0] || questionText}`
-          : 'Ekstrak seluruh teks soal dari gambar/dokumen PDF terlampir secara lengkap dan akurat mengikuti aturan pemisahan & penggabungan soal di atas.'
+    try {
+      const expectedCountHint =
+        preSegmented.length === 1
+          ? `\nINSTRUKSI JUMLAH OBJEK: Teks masukan pengguna ini adalah TEPAT 1 SOAL UTUH. Kembalikan array JSON berisi TEPAT 1 objek soal saja (jangan dipecah menjadi beberapa objek!).`
+          : preSegmented.length > 1
+            ? `\nINSTRUKSI JUMLAH OBJEK: Teks masukan pengguna ini terdiri dari TEPAT ${preSegmented.length} NOMOR SOAL BERBEDA ([SOAL 1] s/d [SOAL ${preSegmented.length}]). Kembalikan array JSON berisi TEPAT ${preSegmented.length} objek soal (1 objek lengkap untuk masing-masing nomor soal, JANGAN menggabungkan nomor soal yang berbeda ke dalam 1 objek!).`
+            : ''
 
-        const contents = [
-          {
-            text: `Kamu adalah guru pendamping belajar yang ramah dan teliti di EQuest untuk pelajar dari berbagai jenjang dan jurusan (Matematika, Sains, Bahasa, IPS, Umum, maupun Teknologi).
+      const formattedUserQuestionBlock = questionText
+        ? preSegmented.length > 1
+          ? `Daftar Soal Pengguna (${preSegmented.length} Soal Berbeda):\n` +
+            preSegmented.map((seg, idx) => `[SOAL ${idx + 1}]\n${seg}`).join('\n\n')
+          : `Teks Soal Pengguna (1 Soal Utuh):\n${preSegmented[0] || questionText}`
+        : 'Ekstrak seluruh teks soal dari gambar/dokumen PDF terlampir secara lengkap dan akurat mengikuti aturan pemisahan & penggabungan soal di atas.'
+
+      const contents = [
+        {
+          text: `Kamu adalah guru pendamping belajar yang ramah dan teliti di EQuest untuk pelajar dari berbagai jenjang dan jurusan (Matematika, Sains, Bahasa, IPS, Umum, maupun Teknologi).
 
 ATURAN WAJIB PEMISAHAN & PENGGABUNGAN SOAL:
 A. KAPAN DIGABUNG MENJADI SATU OBJEK SOAL:
@@ -288,66 +396,108 @@ Format JSON Array (WAJIB tuliskan "explanation" terlebih dahulu langkah demi lan
 ]
 
 ${formattedUserQuestionBlock}`,
+        },
+      ]
+
+      if (file && resolvedFileMime) {
+        contents.push({
+          inlineData: {
+            data: file.buffer.toString('base64'),
+            mimeType: resolvedFileMime,
           },
-        ]
+        })
+      }
 
-        if (file) {
-          contents.push({
-            inlineData: {
-              data: file.buffer.toString('base64'),
-              mimeType: file.mimetype,
-            },
-          })
-        }
+      const response = await generateWithGeminiCascade(
+        contents,
+        file && resolvedFileMime ? 55000 : 25000
+      )
 
-        const response = await generateWithGeminiCascade(contents, file ? 20000 : 14000)
+      const rawText = response.text || ''
+      if (rawText) {
+        const parsedQuestions = parseAiJsonSafely(rawText)
 
-        const rawText = response.text || ''
-        if (rawText) {
-          const parsedQuestions = parseAiJsonSafely(rawText)
+        if (Array.isArray(parsedQuestions) && parsedQuestions.length > 0) {
+          const normalizedQuestions = normalizeAiAnalyzedQuestions(
+            parsedQuestions,
+            questionText || ''
+          )
 
-          if (Array.isArray(parsedQuestions) && parsedQuestions.length > 0) {
-            const normalizedQuestions = normalizeAiAnalyzedQuestions(
-              parsedQuestions,
-              questionText || ''
-            )
-
-            if (normalizedQuestions.length > 0) {
-              return res.json({
-                success: true,
-                source: 'gemini-live',
-                model: response.model,
-                questionCount: normalizedQuestions.length,
-                questions: normalizedQuestions,
-              })
-            }
+          if (normalizedQuestions.length > 0) {
+            return res.json({
+              success: true,
+              source: 'gemini-live',
+              model: response.model,
+              questionCount: normalizedQuestions.length,
+              questions: normalizedQuestions,
+            })
           }
         }
-      } catch (aiErr) {
-        console.warn('Gemini analyze beralih ke parser terstruktur lokal:', aiErr.message)
+
+        lastAiFailureStatus = 422
+        lastAiFailureCode = 'NO_QUESTIONS_DETECTED'
+        lastAiFailureMessage =
+          'Dokumen tidak memuat teks soal yang dapat dikenali oleh AI. Pastikan PDF atau gambar berisi teks soal yang jelas.'
+        console.warn('[Analyze Soal Warning] Respons Gemini tidak menghasilkan array soal valid:', {
+          model: response.model,
+          fileName: file?.originalname || null,
+          previewLength: rawText.length,
+        })
+      }
+    } catch (aiErr) {
+      const errMsg = String(aiErr?.message || aiErr || '')
+      console.error('[Analyze Soal Error] Gemini gagal memproses soal:', {
+        fileName: file?.originalname || null,
+        mimeType: resolvedFileMime,
+        sizeKB: file ? Math.round(file.size / 1024) : 0,
+        message: errMsg.slice(0, 240),
+      })
+      if (
+        errMsg.includes('INVALID_ARGUMENT') ||
+        errMsg.includes('Unable to process input') ||
+        errMsg.includes('corrupted') ||
+        errMsg.includes('malformed') ||
+        errMsg.includes('no pages')
+      ) {
+        lastAiFailureStatus = 422
+        lastAiFailureCode = 'UNREADABLE_UPLOADED_FILE'
+        lastAiFailureMessage =
+          'File PDF atau gambar tidak dapat dibaca (rusak, terproteksi password, atau tidak valid). Silakan pilih file soal lain yang utuh.'
+      } else if (errMsg.includes('Timeout') || errMsg.includes('Waktu permintaan AI habis')) {
+        lastAiFailureStatus = 504
+        lastAiFailureCode = 'AI_ANALYSIS_TIMEOUT'
+        lastAiFailureMessage =
+          'Waktu pemrosesan AI habis karena dokumen cukup padat. Silakan coba klik Lanjutkan kembali.'
+      } else if (errMsg.includes('429') || errMsg.includes('RESOURCE_EXHAUSTED')) {
+        lastAiFailureStatus = 429
+        lastAiFailureCode = 'AI_QUOTA_EXCEEDED'
+        lastAiFailureMessage =
+          'Kuota permintaan Gemini AI sedang penuh sementara. Tunggu beberapa detik lalu klik Lanjutkan kembali.'
+      } else if (
+        errMsg.includes('API_KEY_INVALID') ||
+        errMsg.includes('403') ||
+        errMsg.includes('PERMISSION_DENIED')
+      ) {
+        lastAiFailureStatus = 503
+        lastAiFailureCode = 'GEMINI_API_KEY_INVALID'
+        lastAiFailureMessage =
+          'Konfigurasi GEMINI_API_KEY pada server tidak valid atau ditolak oleh layanan AI.'
       }
     }
 
-    // Fallback terstruktur bila AI sedang tidak terjangkau dan terdapat teks soal
-    if (preSegmented.length > 0) {
-      return res.json({
-        success: true,
-        source: 'equest-structured-parser',
-        questions: null,
-        segmentedTexts: preSegmented,
-      })
-    }
-
-    return res.status(503).json({
+    return res.status(lastAiFailureStatus).json({
       success: false,
-      code: 'AI_EXTRACTION_UNAVAILABLE',
+      code: lastAiFailureCode,
       message:
-        'Layanan ekstraksi dokumen AI sedang sibuk. Silakan coba unggah ulang beberapa saat lagi atau tempelkan teks soal.',
+        lastAiFailureMessage ||
+        'Layanan analisis Gemini AI sedang tidak dapat merespons. Silakan coba klik Lanjutkan sekali lagi.',
     })
   } catch (error) {
+    console.error('[Analyze Soal Unhandled Error]:', error?.message || error)
     res.status(500).json({
-      message: 'Gagal menganalisis soal.',
-      error: error.message,
+      success: false,
+      code: 'ANALYZE_INTERNAL_ERROR',
+      message: 'Gagal menganalisis soal di server. Silakan coba unggah ulang.',
     })
   }
 })
