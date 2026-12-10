@@ -525,27 +525,7 @@ export async function getAccountDataFromMysql(email) {
     ...extraFlags,
   }
 
-  const tasks = taskRows.map((t) => {
-    const numericOrStrId = /^\d+$/.test(String(t.client_task_id))
-      ? Number(t.client_task_id)
-      : t.client_task_id
-    return {
-      id: numericOrStrId,
-      name: t.name,
-      fileName: t.file_name,
-      fileSize: t.file_size,
-      fileType: t.file_type,
-      rawQuestionText: t.raw_question_text || '',
-      questionCount: Number(t.question_count) || 0,
-      uploadDate: t.upload_date_label || '',
-      status: t.status || 'Sedang Dikerjakan',
-      remainingAttempts: Number(t.remaining_attempts ?? 2),
-      userScore: Number(t.user_score) || 0,
-      directStudy: Boolean(t.direct_study),
-      hasSubmittedAnswer: Boolean(t.has_submitted_answer),
-      questions: safeParseJson(t.questions_json, []),
-    }
-  })
+  const tasks = mapTaskRowsToClientTasks(taskRows)
 
   // Kelompokkan kembali user_history_items ke dalam grup tanggal berurutan
   const groupMap = new Map()
@@ -724,12 +704,55 @@ export async function saveAccountProgressToMysql(email, { stats, tasks, history 
     }
 
     if (Array.isArray(tasks)) {
+      const [existingTaskRows] = await conn.query(
+        'SELECT * FROM `user_tasks` WHERE `user_id` = ? FOR UPDATE',
+        [userId]
+      )
+      const existingTaskMap = new Map(
+        existingTaskRows.map((row) => [String(row.client_task_id), row])
+      )
+
       const incomingIds = []
       for (let tIdx = 0; tIdx < tasks.length; tIdx += 1) {
         const t = tasks[tIdx] || {}
         const clientTaskId = String(t.id ?? `task_${tIdx + 1}`).slice(0, 64)
         incomingIds.push(clientTaskId)
+        const existingRow = existingTaskMap.get(clientTaskId)
+
+        // Jika tugas sudah memiliki status evaluasi/finalisasi/kunci otoritatif di server,
+        // lindungi seluruh field evaluasi, remaining_attempts, dan kunci jawaban dari timpaan klien!
+        if (existingRow) {
+          const parsedExisting = parseTaskQuestionsEnvelope(existingRow.questions_json, existingRow)
+          const st = parsedExisting.evaluationState
+          if (st.evaluated || st.finalized || st.keyRevealed) {
+            await conn.query(
+              'UPDATE `user_tasks` SET `sort_order` = ? WHERE `user_id` = ? AND `client_task_id` = ?',
+              [tIdx, userId, clientTaskId]
+            )
+            continue
+          }
+        }
+
         const questionsArr = Array.isArray(t.questions) ? t.questions : []
+        const serializedQuestions =
+          existingRow && questionsArr.length > 0
+            ? (() => {
+                const parsedOld = parseTaskQuestionsEnvelope(existingRow.questions_json, existingRow)
+                const merged = questionsArr.map((q, idx) => {
+                  const prevQ =
+                    parsedOld.questions.find((pq) => Number(pq.id) === Number(q.id)) ||
+                    parsedOld.questions[idx] ||
+                    {}
+                  return {
+                    ...prevQ,
+                    ...q,
+                    correctAnswer: q.correctAnswer || prevQ.correctAnswer || '',
+                    explanation: q.explanation || prevQ.explanation || '',
+                  }
+                })
+                return serializeTaskQuestionsEnvelope(merged, parsedOld.evaluationState)
+              })()
+            : JSON.stringify(questionsArr)
 
         await conn.query(
           `INSERT INTO \`user_tasks\` (
@@ -765,7 +788,7 @@ export async function saveAccountProgressToMysql(email, { stats, tasks, history 
             Math.max(0, Math.floor(Number(t.userScore) || 0)),
             t.directStudy ? 1 : 0,
             t.hasSubmittedAnswer === false ? 0 : 1,
-            JSON.stringify(questionsArr),
+            serializedQuestions,
             tIdx,
           ]
         )
@@ -840,28 +863,782 @@ export async function saveAccountProgressToMysql(email, { stats, tasks, history 
   }
 }
 
-function mapTaskRowsToClientTasks(taskRows = []) {
-  return taskRows.map((t) => {
-    const numericOrStrId = /^\d+$/.test(String(t.client_task_id))
-      ? Number(t.client_task_id)
-      : t.client_task_id
+function parseTaskQuestionsEnvelope(rawJson, taskRow = {}) {
+  const parsed = safeParseJson(rawJson, [])
+  const fallbackRemaining = Number.isFinite(Number(taskRow?.remaining_attempts))
+    ? Math.max(0, Math.floor(Number(taskRow.remaining_attempts)))
+    : 2
+
+  if (parsed && !Array.isArray(parsed) && parsed.__eqTaskMeta === true) {
+    const ev = parsed.evaluationState && typeof parsed.evaluationState === 'object'
+      ? parsed.evaluationState
+      : {}
     return {
-      id: numericOrStrId,
-      name: t.name,
-      fileName: t.file_name,
-      fileSize: t.file_size,
-      fileType: t.file_type,
-      rawQuestionText: t.raw_question_text || '',
-      questionCount: Number(t.question_count) || 0,
-      uploadDate: t.upload_date_label || '',
-      status: t.status || 'Sedang Dikerjakan',
-      remainingAttempts: Number(t.remaining_attempts ?? 2),
-      userScore: Number(t.user_score) || 0,
-      directStudy: Boolean(t.direct_study),
-      hasSubmittedAnswer: Boolean(t.has_submitted_answer),
-      questions: safeParseJson(t.questions_json, []),
+      questions: Array.isArray(parsed.questions) ? parsed.questions : [],
+      evaluationState: {
+        evaluated: Boolean(ev.evaluated),
+        finalized: Boolean(ev.finalized),
+        keyRevealed: Boolean(ev.keyRevealed),
+        remainingAttempts: Number.isFinite(Number(ev.remainingAttempts))
+          ? Math.max(0, Math.floor(Number(ev.remainingAttempts)))
+          : fallbackRemaining,
+        earnedXp: Math.max(0, Math.floor(Number(ev.earnedXp) || 0)),
+        earnedTickets: Math.max(0, Math.floor(Number(ev.earnedTickets) || 0)),
+        userScore: Math.max(0, Math.floor(Number(ev.userScore ?? taskRow?.user_score) || 0)),
+        answerFileName: ev.answerFileName || null,
+        evaluatedAt: ev.evaluatedAt || null,
+        finalizedAt: ev.finalizedAt || null,
+        keyRevealedAt: ev.keyRevealedAt || null,
+      },
     }
+  }
+
+  const questionsArr = Array.isArray(parsed) ? parsed : []
+  const isCompletedLegacy = String(taskRow?.status || '').trim() === 'Selesai'
+  const isDirectLegacy = Boolean(taskRow?.direct_study)
+  return {
+    questions: questionsArr,
+    evaluationState: {
+      evaluated: Boolean(isCompletedLegacy || taskRow?.has_submitted_answer),
+      finalized: isCompletedLegacy && !isDirectLegacy,
+      keyRevealed: isDirectLegacy,
+      remainingAttempts: fallbackRemaining,
+      earnedXp: 0,
+      earnedTickets: 0,
+      userScore: Math.max(0, Math.floor(Number(taskRow?.user_score) || 0)),
+      answerFileName: null,
+      evaluatedAt: null,
+      finalizedAt: null,
+      keyRevealedAt: null,
+    },
+  }
+}
+
+function serializeTaskQuestionsEnvelope(questions = [], evaluationState = {}) {
+  return JSON.stringify({
+    __eqTaskMeta: true,
+    evaluationState: {
+      evaluated: Boolean(evaluationState.evaluated),
+      finalized: Boolean(evaluationState.finalized),
+      keyRevealed: Boolean(evaluationState.keyRevealed),
+      remainingAttempts: Math.max(0, Math.floor(Number(evaluationState.remainingAttempts ?? 2) || 0)),
+      earnedXp: Math.max(0, Math.floor(Number(evaluationState.earnedXp) || 0)),
+      earnedTickets: Math.max(0, Math.floor(Number(evaluationState.earnedTickets) || 0)),
+      userScore: Math.max(0, Math.floor(Number(evaluationState.userScore) || 0)),
+      answerFileName: evaluationState.answerFileName || null,
+      evaluatedAt: evaluationState.evaluatedAt || null,
+      finalizedAt: evaluationState.finalizedAt || null,
+      keyRevealedAt: evaluationState.keyRevealedAt || null,
+    },
+    questions: Array.isArray(questions) ? questions : [],
   })
+}
+
+export function isTaskKeyUnlocked(taskRow = {}, evaluationState = {}) {
+  return Boolean(
+    evaluationState?.finalized ||
+      evaluationState?.keyRevealed ||
+      taskRow?.direct_study ||
+      String(taskRow?.status || '').trim() === 'Selesai'
+  )
+}
+
+export function redactQuestionsForClient(questions = [], remainingAttempts = 0) {
+  const wrongNotice =
+    remainingAttempts > 0
+      ? 'Jawaban belum tepat. Kamu masih memiliki kesempatan untuk memperbaikinya.'
+      : 'Jawaban belum tepat.'
+  return (Array.isArray(questions) ? questions : []).map((q, idx) => ({
+    id: Number(q?.id) || idx + 1,
+    question: String(q?.question || ''),
+    userAnswer: String(q?.userAnswer || ''),
+    isCorrect: Boolean(q?.isCorrect),
+    points: Number(q?.points) || 10,
+    hint: q?.isCorrect ? 'Jawabanmu sudah tepat!' : wrongNotice,
+  }))
+}
+
+function formatTaskRowForClient(t, options = {}) {
+  const { forceRedactionCheck = true } = options
+  const numericOrStrId = /^\d+$/.test(String(t.client_task_id))
+    ? Number(t.client_task_id)
+    : t.client_task_id
+  const { questions, evaluationState } = parseTaskQuestionsEnvelope(t.questions_json, t)
+  const unlocked = isTaskKeyUnlocked(t, evaluationState)
+  const shouldRedact = forceRedactionCheck && evaluationState.evaluated && !unlocked
+
+  return {
+    id: numericOrStrId,
+    name: t.name,
+    fileName: t.file_name,
+    fileSize: t.file_size,
+    fileType: t.file_type,
+    rawQuestionText: t.raw_question_text || '',
+    questionCount: Number(t.question_count) || questions.length,
+    uploadDate: t.upload_date_label || '',
+    status: t.status || 'Sedang Dikerjakan',
+    remainingAttempts: evaluationState.remainingAttempts,
+    userScore: evaluationState.userScore,
+    directStudy: Boolean(t.direct_study),
+    hasSubmittedAnswer: Boolean(t.has_submitted_answer),
+    answerFileName: evaluationState.answerFileName || null,
+    keyUnlocked: unlocked,
+    evaluationState,
+    questions: shouldRedact
+      ? redactQuestionsForClient(questions, evaluationState.remainingAttempts)
+      : questions,
+  }
+}
+
+function mapTaskRowsToClientTasks(taskRows = []) {
+  return taskRows.map((t) => formatTaskRowForClient(t))
+}
+
+/**
+ * Menyimpan hasil evaluasi Gemini AI secara otoritatif di MySQL (dengan kunci jawaban & penjelasan
+ * penuh tetap tersimpan di database, tetapi respons ke klien DISENSOR sebelum finalisasi/buka kunci).
+ */
+export async function saveEvaluatedTaskToMysql(
+  authEmail,
+  { taskId, taskName, fileName, evaluatedQuestions, answerFileName = null } = {}
+) {
+  const normalized = normalizeEmail(authEmail)
+  const clientTaskId = String(taskId ?? '').trim().slice(0, 64)
+  if (!normalized || !clientTaskId || !Array.isArray(evaluatedQuestions) || evaluatedQuestions.length === 0) {
+    return { ok: false, status: 400, code: 'INVALID_EVALUATION_SAVE', message: 'Data evaluasi tugas tidak valid.' }
+  }
+
+  const db = getDbPool()
+  const conn = await db.getConnection()
+  try {
+    await conn.beginTransaction()
+
+    const [uRows] = await conn.query('SELECT `id` FROM `users` WHERE `email` = ? LIMIT 1', [normalized])
+    if (uRows.length === 0) {
+      await conn.rollback()
+      return { ok: false, status: 404, code: 'USER_NOT_FOUND', message: 'Akun pengguna tidak ditemukan.' }
+    }
+    const userId = Number(uRows[0].id)
+
+    const [existingRows] = await conn.query(
+      'SELECT * FROM `user_tasks` WHERE `user_id` = ? AND `client_task_id` = ? LIMIT 1 FOR UPDATE',
+      [userId, clientTaskId]
+    )
+
+    let remainingAttempts = 2
+    let mergedQuestions = evaluatedQuestions
+    let resolvedName = String(taskName || fileName || 'soal_latihan.pdf').slice(0, 255)
+    let resolvedFileName = String(fileName || taskName || 'soal_latihan.pdf').slice(0, 255)
+
+    if (existingRows.length > 0) {
+      const existing = existingRows[0]
+      const parsed = parseTaskQuestionsEnvelope(existing.questions_json, existing)
+      if (parsed.evaluationState.finalized) {
+        await conn.rollback()
+        return {
+          ok: false,
+          status: 409,
+          code: 'EVALUATION_ALREADY_FINALIZED',
+          message: 'Evaluasi tugas ini sudah difinalisasi dan tidak dapat diubah lagi.',
+        }
+      }
+      if (parsed.evaluationState.keyRevealed) {
+        await conn.rollback()
+        return {
+          ok: false,
+          status: 409,
+          code: 'ANSWER_KEY_ALREADY_REVEALED',
+          message: 'Kunci jawaban tugas ini sudah dibuka sehingga evaluasi tidak dapat diulang.',
+        }
+      }
+      remainingAttempts = parsed.evaluationState.remainingAttempts
+      resolvedName = existing.name || resolvedName
+      resolvedFileName = existing.file_name || resolvedFileName
+      mergedQuestions = evaluatedQuestions.map((q, idx) => {
+        const prev = parsed.questions.find((pq) => Number(pq.id) === Number(q.id)) || parsed.questions[idx] || {}
+        return {
+          ...prev,
+          ...q,
+          id: Number(q.id) || idx + 1,
+          correctAnswer: q.correctAnswer || prev.correctAnswer || '',
+          explanation: prev.explanation || q.aiFeedback || q.explanation || '',
+          aiFeedback: q.aiFeedback || prev.aiFeedback || '',
+        }
+      })
+    }
+
+    const totalQ = mergedQuestions.length || 1
+    const correctQ = mergedQuestions.filter((q) => q.isCorrect).length
+    const userScore = Math.round((correctQ / totalQ) * 100)
+
+    const evaluationState = {
+      evaluated: true,
+      finalized: false,
+      keyRevealed: false,
+      remainingAttempts,
+      earnedXp: 0,
+      earnedTickets: 0,
+      userScore,
+      answerFileName: answerFileName || null,
+      evaluatedAt: new Date().toISOString(),
+      finalizedAt: null,
+      keyRevealedAt: null,
+    }
+
+    const envelopeJson = serializeTaskQuestionsEnvelope(mergedQuestions, evaluationState)
+
+    if (existingRows.length > 0) {
+      await conn.query(
+        `UPDATE \`user_tasks\`
+         SET \`status\` = 'Sedang Dikerjakan',
+             \`remaining_attempts\` = ?,
+             \`user_score\` = ?,
+             \`direct_study\` = 0,
+             \`has_submitted_answer\` = 1,
+             \`question_count\` = ?,
+             \`questions_json\` = ?
+         WHERE \`user_id\` = ? AND \`client_task_id\` = ?`,
+        [remainingAttempts, userScore, mergedQuestions.length, envelopeJson, userId, clientTaskId]
+      )
+    } else {
+      await conn.query(
+        `INSERT INTO \`user_tasks\` (
+          \`user_id\`, \`client_task_id\`, \`name\`, \`file_name\`, \`question_count\`,
+          \`upload_date_label\`, \`status\`, \`remaining_attempts\`, \`user_score\`,
+          \`direct_study\`, \`has_submitted_answer\`, \`questions_json\`, \`sort_order\`
+        ) VALUES (?, ?, ?, ?, ?, ?, 'Sedang Dikerjakan', ?, ?, 0, 1, ?, 0)`,
+        [
+          userId,
+          clientTaskId,
+          resolvedName,
+          resolvedFileName,
+          mergedQuestions.length,
+          new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' }),
+          remainingAttempts,
+          userScore,
+          envelopeJson,
+        ]
+      )
+    }
+
+    await conn.commit()
+
+    return {
+      ok: true,
+      status: 200,
+      taskId: /^\d+$/.test(clientTaskId) ? Number(clientTaskId) : clientTaskId,
+      evaluationState,
+      keyUnlocked: false,
+      questions: redactQuestionsForClient(mergedQuestions, remainingAttempts),
+    }
+  } catch (err) {
+    try {
+      await conn.rollback()
+    } catch (_) {}
+    throw err
+  } finally {
+    conn.release()
+  }
+}
+
+/**
+ * Mengambil status evaluasi otoritatif satu tugas milik pengguna dari MySQL.
+ * Kunci jawaban dan penjelasan AI HANYA disertakan jika sudah difinalisasi atau kunci sudah dibuka.
+ */
+export async function getTaskEvaluationFromMysql(authEmail, rawTaskId) {
+  const normalized = normalizeEmail(authEmail)
+  const clientTaskId = String(rawTaskId ?? '').trim().slice(0, 64)
+  if (!normalized || !clientTaskId) {
+    return { ok: false, status: 400, code: 'INVALID_TASK_ID', message: 'ID tugas tidak valid.' }
+  }
+
+  const db = getDbPool()
+  const [uRows] = await db.query('SELECT `id` FROM `users` WHERE `email` = ? LIMIT 1', [normalized])
+  if (uRows.length === 0) {
+    return { ok: false, status: 404, code: 'USER_NOT_FOUND', message: 'Akun pengguna tidak ditemukan.' }
+  }
+  const userId = Number(uRows[0].id)
+
+  const [rows] = await db.query(
+    'SELECT * FROM `user_tasks` WHERE `user_id` = ? AND `client_task_id` = ? LIMIT 1',
+    [userId, clientTaskId]
+  )
+  if (rows.length === 0) {
+    return {
+      ok: false,
+      status: 404,
+      code: 'TASK_NOT_FOUND',
+      message: 'Tugas tidak ditemukan atau bukan milik akun Anda.',
+    }
+  }
+
+  const task = formatTaskRowForClient(rows[0], { forceRedactionCheck: true })
+  return {
+    ok: true,
+    status: 200,
+    task,
+    keyUnlocked: task.keyUnlocked,
+    evaluationState: task.evaluationState,
+    questions: task.questions,
+  }
+}
+
+/**
+ * Memperbaiki jawaban yang SALAH menggunakan pemeriksaan ulang Gemini AI di backend.
+ * - Mengabaikan upaya mengubah soal yang sudah benar (mencegah manipulasi poin).
+ * - Mengurangi remaining_attempts secara otoritatif di MySQL.
+ * - Tetap menyembunyikan kunci jawaban & penjelasan AI sebelum finalisasi/buka kunci.
+ */
+export async function retryTaskEvaluationInMysql(authEmail, rawTaskId, correctionsMap, evaluateEditedFn) {
+  const normalized = normalizeEmail(authEmail)
+  const clientTaskId = String(rawTaskId ?? '').trim().slice(0, 64)
+  if (!normalized || !clientTaskId || !correctionsMap || typeof correctionsMap !== 'object') {
+    return { ok: false, status: 400, code: 'INVALID_RETRY_PAYLOAD', message: 'Data perbaikan jawaban tidak valid.' }
+  }
+
+  const db = getDbPool()
+  const [uRows] = await db.query('SELECT `id` FROM `users` WHERE `email` = ? LIMIT 1', [normalized])
+  if (uRows.length === 0) {
+    return { ok: false, status: 404, code: 'USER_NOT_FOUND', message: 'Akun pengguna tidak ditemukan.' }
+  }
+  const userId = Number(uRows[0].id)
+
+  const [preRows] = await db.query(
+    'SELECT * FROM `user_tasks` WHERE `user_id` = ? AND `client_task_id` = ? LIMIT 1',
+    [userId, clientTaskId]
+  )
+  if (preRows.length === 0) {
+    return { ok: false, status: 404, code: 'TASK_NOT_FOUND', message: 'Tugas tidak ditemukan atau bukan milik akun Anda.' }
+  }
+
+  const preParsed = parseTaskQuestionsEnvelope(preRows[0].questions_json, preRows[0])
+  if (preParsed.evaluationState.finalized) {
+    return { ok: false, status: 409, code: 'EVALUATION_ALREADY_FINALIZED', message: 'Evaluasi sudah difinalisasi sehingga jawaban tidak dapat diubah lagi.' }
+  }
+  if (preParsed.evaluationState.keyRevealed || preRows[0].direct_study) {
+    return { ok: false, status: 409, code: 'ANSWER_KEY_ALREADY_REVEALED', message: 'Kunci jawaban sudah dibuka sehingga perbaikan jawaban tidak lagi tersedia.' }
+  }
+  if (preParsed.evaluationState.remainingAttempts <= 0) {
+    return { ok: false, status: 400, code: 'NO_REMAINING_ATTEMPTS', message: 'Kesempatan perbaikan jawaban sudah habis.' }
+  }
+
+  // Ambil HANYA soal yang masih SALAH dan memiliki input perbaikan tidak kosong
+  const editedWrongQuestions = preParsed.questions
+    .filter((q) => !q.isCorrect)
+    .map((q) => {
+      const rawVal = correctionsMap[String(q.id)] ?? correctionsMap[Number(q.id)]
+      const trimmed = rawVal !== undefined && rawVal !== null ? String(rawVal).trim() : ''
+      if (!trimmed) return null
+      return {
+        id: Number(q.id),
+        question: String(q.question || ''),
+        correctAnswer: String(q.correctAnswer || ''),
+        userAnswer: trimmed,
+      }
+    })
+    .filter(Boolean)
+
+  if (editedWrongQuestions.length === 0) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'EMPTY_CORRECTIONS',
+      message: 'Tuliskan perbaikan minimal pada satu soal yang masih salah.',
+    }
+  }
+
+  // Panggil Gemini AI untuk memeriksa ulang jawaban perbaikan secara objektif
+  const aiEvaluations = await evaluateEditedFn(editedWrongQuestions)
+  if (!Array.isArray(aiEvaluations) || aiEvaluations.length === 0) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'AI_RETRY_EVALUATION_FAILED',
+      message: 'AI gagal memeriksa ulang jawaban perbaikanmu. Kesempatan perbaikan tidak berkurang; silakan coba lagi.',
+    }
+  }
+
+  const conn = await db.getConnection()
+  try {
+    await conn.beginTransaction()
+
+    const [lockedRows] = await conn.query(
+      'SELECT * FROM `user_tasks` WHERE `user_id` = ? AND `client_task_id` = ? LIMIT 1 FOR UPDATE',
+      [userId, clientTaskId]
+    )
+    if (lockedRows.length === 0) {
+      await conn.rollback()
+      return { ok: false, status: 404, code: 'TASK_NOT_FOUND', message: 'Tugas tidak ditemukan.' }
+    }
+
+    const parsed = parseTaskQuestionsEnvelope(lockedRows[0].questions_json, lockedRows[0])
+    if (parsed.evaluationState.finalized || parsed.evaluationState.keyRevealed || parsed.evaluationState.remainingAttempts <= 0) {
+      await conn.rollback()
+      return {
+        ok: false,
+        status: 409,
+        code: 'RETRY_STATE_CHANGED',
+        message: 'Status evaluasi telah berubah atau kesempatan perbaikan sudah habis.',
+      }
+    }
+
+    const updatedQuestions = parsed.questions.map((q) => {
+      // Soal yang sudah benar TIDAK boleh diubah atau dimanipulasi
+      if (q.isCorrect) return q
+
+      const edited = editedWrongQuestions.find((eq) => Number(eq.id) === Number(q.id))
+      if (!edited) return q
+
+      const aiEv = aiEvaluations.find((ev) => Number(ev.id) === Number(q.id))
+      if (!aiEv || typeof aiEv.isCorrect !== 'boolean') return q
+
+      return {
+        ...q,
+        userAnswer: edited.userAnswer,
+        isCorrect: Boolean(aiEv.isCorrect),
+        aiFeedback: String(aiEv.aiExplanation || q.aiFeedback || '').trim(),
+        hint: String(aiEv.hint || q.hint || '').trim(),
+      }
+    })
+
+    const nextRemaining = Math.max(0, parsed.evaluationState.remainingAttempts - 1)
+    const totalQ = updatedQuestions.length || 1
+    const correctQ = updatedQuestions.filter((q) => q.isCorrect).length
+    const nextScore = Math.round((correctQ / totalQ) * 100)
+
+    const nextState = {
+      ...parsed.evaluationState,
+      evaluated: true,
+      remainingAttempts: nextRemaining,
+      userScore: nextScore,
+      evaluatedAt: new Date().toISOString(),
+    }
+
+    await conn.query(
+      `UPDATE \`user_tasks\`
+       SET \`remaining_attempts\` = ?,
+           \`user_score\` = ?,
+           \`questions_json\` = ?
+       WHERE \`user_id\` = ? AND \`client_task_id\` = ?`,
+      [nextRemaining, nextScore, serializeTaskQuestionsEnvelope(updatedQuestions, nextState), userId, clientTaskId]
+    )
+
+    await conn.commit()
+
+    return {
+      ok: true,
+      status: 200,
+      keyUnlocked: false,
+      remainingAttempts: nextRemaining,
+      userScore: nextScore,
+      evaluationState: nextState,
+      questions: redactQuestionsForClient(updatedQuestions, nextRemaining),
+    }
+  } catch (err) {
+    try {
+      await conn.rollback()
+    } catch (_) {}
+    throw err
+  } finally {
+    conn.release()
+  }
+}
+
+/**
+ * Membuka kunci jawaban secara permanen atas konfirmasi pengguna ("Lihat Kunci Jawaban").
+ * - Menyetel keyRevealed = true, earnedXp = 0, earnedTickets = 0, remainingAttempts = 0.
+ * - Mengunci evaluasi agar pengguna tidak bisa kembali memperbaiki jawaban demi XP.
+ * - Idempotent.
+ */
+export async function revealTaskKeyInMysql(authEmail, rawTaskId) {
+  const normalized = normalizeEmail(authEmail)
+  const clientTaskId = String(rawTaskId ?? '').trim().slice(0, 64)
+  if (!normalized || !clientTaskId) {
+    return { ok: false, status: 400, code: 'INVALID_TASK_ID', message: 'ID tugas tidak valid.' }
+  }
+
+  const db = getDbPool()
+  const conn = await db.getConnection()
+  try {
+    await conn.beginTransaction()
+
+    const [uRows] = await conn.query('SELECT `id` FROM `users` WHERE `email` = ? LIMIT 1', [normalized])
+    if (uRows.length === 0) {
+      await conn.rollback()
+      return { ok: false, status: 404, code: 'USER_NOT_FOUND', message: 'Akun pengguna tidak ditemukan.' }
+    }
+    const userId = Number(uRows[0].id)
+
+    const [rows] = await conn.query(
+      'SELECT * FROM `user_tasks` WHERE `user_id` = ? AND `client_task_id` = ? LIMIT 1 FOR UPDATE',
+      [userId, clientTaskId]
+    )
+    if (rows.length === 0) {
+      await conn.rollback()
+      return { ok: false, status: 404, code: 'TASK_NOT_FOUND', message: 'Tugas tidak ditemukan atau bukan milik akun Anda.' }
+    }
+
+    const row = rows[0]
+    const parsed = parseTaskQuestionsEnvelope(row.questions_json, row)
+
+    // Jika sudah pernah difinalisasi dengan poin sebelumnya, kembalikan kunci secara idempotent tanpa mengubah XP
+    if (parsed.evaluationState.finalized) {
+      await conn.commit()
+      return {
+        ok: true,
+        status: 200,
+        keyUnlocked: true,
+        alreadyFinalized: true,
+        earnedXp: parsed.evaluationState.earnedXp,
+        earnedTickets: parsed.evaluationState.earnedTickets,
+        evaluationState: parsed.evaluationState,
+        questions: parsed.questions,
+      }
+    }
+
+    const nextState = {
+      ...parsed.evaluationState,
+      evaluated: true,
+      keyRevealed: true,
+      finalized: false,
+      remainingAttempts: 0,
+      earnedXp: 0,
+      earnedTickets: 0,
+      keyRevealedAt: parsed.evaluationState.keyRevealedAt || new Date().toISOString(),
+    }
+
+    await conn.query(
+      `UPDATE \`user_tasks\`
+       SET \`status\` = 'Selesai',
+           \`remaining_attempts\` = 0,
+           \`direct_study\` = 1,
+           \`questions_json\` = ?
+       WHERE \`user_id\` = ? AND \`client_task_id\` = ?`,
+      [serializeTaskQuestionsEnvelope(parsed.questions, nextState), userId, clientTaskId]
+    )
+
+    await conn.commit()
+
+    return {
+      ok: true,
+      status: 200,
+      keyUnlocked: true,
+      alreadyFinalized: false,
+      earnedXp: 0,
+      earnedTickets: 0,
+      evaluationState: nextState,
+      questions: parsed.questions,
+    }
+  } catch (err) {
+    try {
+      await conn.rollback()
+    } catch (_) {}
+    throw err
+  } finally {
+    conn.release()
+  }
+}
+
+/**
+ * Memfinalisasi hasil evaluasi jawaban ("Selesai & Ambil Poin") secara ATOMIK & IDEMPOTENT di MySQL:
+ * - Mengunci jawaban terakhir & remainingAttempts = 0.
+ * - Menghitung XP (10 XP per jawaban benar) & bonus tiket (+1 jika skor >= 80) di backend (0 jika kunci sudah dibuka).
+ * - Memperbarui user_stats & user_history_items dalam satu transaksi MySQL FOR UPDATE.
+ * - Pemanggilan berulang bersifat idempotent dan TIDAK pernah menggandakan XP/tiket.
+ * - Kunci jawaban & penjelasan AI baru dikembalikan setelah transaksi commit berhasil.
+ */
+export async function finalizeTaskEvaluationInMysql(authEmail, rawTaskId) {
+  const normalized = normalizeEmail(authEmail)
+  const clientTaskId = String(rawTaskId ?? '').trim().slice(0, 64)
+  if (!normalized || !clientTaskId) {
+    return { ok: false, status: 400, code: 'INVALID_TASK_ID', message: 'ID tugas tidak valid.' }
+  }
+
+  const db = getDbPool()
+  const conn = await db.getConnection()
+  try {
+    await conn.beginTransaction()
+
+    const [uRows] = await conn.query('SELECT `id` FROM `users` WHERE `email` = ? LIMIT 1', [normalized])
+    if (uRows.length === 0) {
+      await conn.rollback()
+      return { ok: false, status: 404, code: 'USER_NOT_FOUND', message: 'Akun pengguna tidak ditemukan.' }
+    }
+    const userId = Number(uRows[0].id)
+
+    const [taskRows] = await conn.query(
+      'SELECT * FROM `user_tasks` WHERE `user_id` = ? AND `client_task_id` = ? LIMIT 1 FOR UPDATE',
+      [userId, clientTaskId]
+    )
+    if (taskRows.length === 0) {
+      await conn.rollback()
+      return { ok: false, status: 404, code: 'TASK_NOT_FOUND', message: 'Tugas tidak ditemukan atau bukan milik akun Anda.' }
+    }
+
+    const [statRows] = await conn.query(
+      'SELECT * FROM `user_stats` WHERE `user_id` = ? LIMIT 1 FOR UPDATE',
+      [userId]
+    )
+    const stRow = statRows[0] || {}
+    const taskRow = taskRows[0]
+    const parsed = parseTaskQuestionsEnvelope(taskRow.questions_json, taskRow)
+
+    // IDEMPOTENT GUARD: Jika sudah difinalisasi sebelumnya, JANGAN tambah XP/tiket lagi!
+    if (parsed.evaluationState.finalized) {
+      await conn.commit()
+      return {
+        ok: true,
+        status: 200,
+        finalized: true,
+        alreadyFinalized: true,
+        keyUnlocked: true,
+        earnedXp: parsed.evaluationState.earnedXp,
+        earnedTickets: parsed.evaluationState.earnedTickets,
+        userScore: parsed.evaluationState.userScore,
+        correctCount: parsed.questions.filter((q) => q.isCorrect).length,
+        totalQuestions: parsed.questions.length || 1,
+        stats: {
+          xp: Number(stRow.xp) || 0,
+          xpMonth: Number(stRow.xp_month) || 0,
+          tickets: Number(stRow.tickets) || 0,
+          soalSelesai: Number(stRow.soal_selesai) || 0,
+          completedLatihan: Number(stRow.completed_latihan) || 0,
+        },
+        evaluationState: parsed.evaluationState,
+        questions: parsed.questions,
+      }
+    }
+
+    const totalQ = parsed.questions.length || 1
+    const correctCount = parsed.questions.filter((q) => q.isCorrect).length
+    const userScore = Math.round((correctCount / totalQ) * 100)
+
+    // Jika pengguna sudah membuka kunci jawaban sebelumnya, XP & tiket wajib 0
+    const usedKeyHelp = Boolean(parsed.evaluationState.keyRevealed || taskRow.direct_study)
+    const earnedXp = usedKeyHelp ? 0 : correctCount * 10
+    const earnedTickets = usedKeyHelp ? 0 : userScore >= 80 ? 1 : 0
+
+    const nextXp = (Number(stRow.xp) || 0) + earnedXp
+    const nextXpMonth = (Number(stRow.xp_month) || 0) + earnedXp
+    const nextTickets = (Number(stRow.tickets) || 0) + earnedTickets
+    const nextSoalSelesai = (Number(stRow.soal_selesai) || 0) + (usedKeyHelp ? 0 : correctCount)
+    const nextCompletedLatihan = (Number(stRow.completed_latihan) || 0) + (usedKeyHelp ? 0 : 1)
+    const nextActivityMonth = (Number(stRow.activity_month) || 0) + 1
+
+    const nextState = {
+      ...parsed.evaluationState,
+      evaluated: true,
+      finalized: true,
+      keyRevealed: usedKeyHelp,
+      remainingAttempts: 0,
+      earnedXp,
+      earnedTickets,
+      userScore,
+      finalizedAt: new Date().toISOString(),
+    }
+
+    await conn.query(
+      `UPDATE \`user_tasks\`
+       SET \`status\` = 'Selesai',
+           \`remaining_attempts\` = 0,
+           \`user_score\` = ?,
+           \`direct_study\` = ?,
+           \`has_submitted_answer\` = 1,
+           \`questions_json\` = ?
+       WHERE \`user_id\` = ? AND \`client_task_id\` = ?`,
+      [
+        userScore,
+        usedKeyHelp ? 1 : 0,
+        serializeTaskQuestionsEnvelope(parsed.questions, nextState),
+        userId,
+        clientTaskId,
+      ]
+    )
+
+    if (!usedKeyHelp) {
+      await conn.query(
+        `UPDATE \`user_stats\`
+         SET \`xp\` = ?,
+             \`xp_month\` = ?,
+             \`tickets\` = ?,
+             \`soal_selesai\` = ?,
+             \`completed_latihan\` = ?,
+             \`activity_month\` = ?
+         WHERE \`user_id\` = ?`,
+        [nextXp, nextXpMonth, nextTickets, nextSoalSelesai, nextCompletedLatihan, nextActivityMonth, userId]
+      )
+    }
+
+    const now = new Date()
+    const dateLabel = now.toLocaleDateString('id-ID', {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+    })
+    const dayName = now.toLocaleDateString('id-ID', { weekday: 'long' })
+    const histUid = `hi_task_final_${clientTaskId}`.slice(0, 90)
+    const badgeText = usedKeyHelp ? '0 XP (Kunci Dibuka)' : `+${earnedXp} XP`
+    const badgeClass = usedKeyHelp
+      ? 'bg-slate-100 text-slate-600'
+      : 'bg-[#E1F7E9] text-[#16A34A]'
+    const subtitle = usedKeyHelp
+      ? `${taskRow.file_name || taskRow.name} • Kunci jawaban dibuka (0 XP)`
+      : `${taskRow.file_name || taskRow.name} • Skor ${userScore}/100${earnedTickets > 0 ? ' • +1 Tiket' : ''}`
+
+    await conn.query(
+      `INSERT INTO \`user_history_items\` (
+        \`user_id\`, \`history_uid\`, \`date_label\`, \`day_name\`, \`item_type\`,
+        \`title\`, \`subtitle\`, \`badge_text\`, \`badge_class\`, \`has_action\`,
+        \`related_task_id\`, \`group_order\`, \`item_order\`
+      ) VALUES (?, ?, ?, ?, 'task', ?, ?, ?, ?, 1, ?, 0, 0)
+      ON DUPLICATE KEY UPDATE
+        \`subtitle\` = VALUES(\`subtitle\`),
+        \`badge_text\` = VALUES(\`badge_text\`),
+        \`badge_class\` = VALUES(\`badge_class\`)`,
+      [
+        userId,
+        histUid,
+        dateLabel,
+        dayName,
+        `Menyelesaikan ${taskRow.name || taskRow.file_name || 'Latihan'}`,
+        subtitle.slice(0, 255),
+        badgeText,
+        badgeClass,
+        clientTaskId,
+      ]
+    )
+
+    await conn.commit()
+
+    return {
+      ok: true,
+      status: 200,
+      finalized: true,
+      alreadyFinalized: false,
+      keyUnlocked: true,
+      earnedXp,
+      earnedTickets,
+      userScore,
+      correctCount,
+      totalQuestions: totalQ,
+      stats: {
+        xp: nextXp,
+        xpMonth: nextXpMonth,
+        tickets: nextTickets,
+        soalSelesai: nextSoalSelesai,
+        completedLatihan: nextCompletedLatihan,
+      },
+      evaluationState: nextState,
+      questions: parsed.questions,
+    }
+  } catch (err) {
+    try {
+      await conn.rollback()
+    } catch (_) {}
+    throw err
+  } finally {
+    conn.release()
+  }
 }
 
 /**

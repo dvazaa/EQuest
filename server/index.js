@@ -26,9 +26,15 @@ import {
 import {
   buildSortedLeaderboardFromMysql,
   deleteUserTaskFromMysql,
+  finalizeTaskEvaluationInMysql,
   getAccountDataFromMysql,
   getRankTierServer,
+  getTaskEvaluationFromMysql,
+  redactQuestionsForClient,
+  retryTaskEvaluationInMysql,
+  revealTaskKeyInMysql,
   saveAccountProgressToMysql,
+  saveEvaluatedTaskToMysql,
 } from './utils/streakService.js'
 import {
   normalizeAiAnalyzedQuestions,
@@ -545,6 +551,7 @@ function parseAiEvaluationObjectSafely(rawText = '') {
 // 4. Evaluasi & Periksa Jawaban Siswa dengan Gemini AI (mendukung file PDF/Gambar/Teks & ketikan langsung)
 app.post('/api/evaluate-answers', handleOptionalAnswerFileUpload, async (req, res) => {
   try {
+    const authUser = await getOptionalAuthUser(req)
     const rawQuestions = req.body?.questions
     let questions = []
     if (typeof rawQuestions === 'string') {
@@ -791,14 +798,77 @@ Kembalikan HANYA JSON Object murni (tanpa markdown \`\`\`json):
               })
             }
 
+            const fullEvaluatedQuestions = normalizedQuestions.map((q, idx) => {
+              const ev = mappedEvaluations[idx]
+              return {
+                id: q.id,
+                question: q.question,
+                userAnswer: ev.extractedUserAnswer,
+                isCorrect: Boolean(ev.isCorrect),
+                correctAnswer: ev.correctAnswer || q.correctAnswer,
+                aiFeedback: ev.aiExplanation || '',
+                hint: ev.hint || '',
+                points: 10,
+              }
+            })
+
+            let persistedState = null
+            if (authUser?.email && taskId) {
+              const saveRes = await saveEvaluatedTaskToMysql(authUser.email, {
+                taskId,
+                taskName: req.body?.taskName || file?.originalname || 'soal_latihan.pdf',
+                fileName: req.body?.taskFileName || req.body?.taskName || file?.originalname || 'soal_latihan.pdf',
+                evaluatedQuestions: fullEvaluatedQuestions,
+                answerFileName: file?.originalname || null,
+              })
+              if (!saveRes.ok) {
+                return res.status(saveRes.status || 409).json({
+                  success: false,
+                  code: saveRes.code,
+                  message: saveRes.message,
+                })
+              }
+              persistedState = saveRes.evaluationState
+            }
+
+            const remainingAttempts = persistedState?.remainingAttempts ?? 2
+            const wrongNotice =
+              remainingAttempts > 0
+                ? 'Jawaban belum tepat. Kamu masih memiliki kesempatan untuk memperbaikinya.'
+                : 'Jawaban belum tepat.'
+
+            // KEAMANAN: Kunci jawaban (correctAnswer) & penjelasan AI (aiExplanation)
+            // TIDAK PERNAH dikirim ke frontend sebelum finalisasi atau konfirmasi Lihat Kunci Jawaban.
+            const redactedEvaluations = mappedEvaluations.map((ev) => ({
+              id: ev.id,
+              extractedUserAnswer: ev.extractedUserAnswer,
+              isCorrect: Boolean(ev.isCorrect),
+              hint: ev.isCorrect ? 'Jawabanmu sudah tepat!' : wrongNotice,
+            }))
+
             return res.json({
               success: true,
               source: 'gemini-live',
               model: response.model,
               taskId,
               fileName: file?.originalname || null,
-              documentSummary: String(parsed.documentSummary || '').trim(),
-              evaluations: mappedEvaluations,
+              keyUnlocked: false,
+              evaluationState: persistedState || {
+                evaluated: true,
+                finalized: false,
+                keyRevealed: false,
+                remainingAttempts,
+                earnedXp: 0,
+                earnedTickets: 0,
+                userScore: Math.round(
+                  (mappedEvaluations.filter((e) => e.isCorrect).length /
+                    (mappedEvaluations.length || 1)) *
+                    100
+                ),
+                answerFileName: file?.originalname || null,
+              },
+              evaluations: redactedEvaluations,
+              questions: redactQuestionsForClient(fullEvaluatedQuestions, remainingAttempts),
             })
           }
         }
@@ -870,6 +940,195 @@ Kembalikan HANYA JSON Object murni (tanpa markdown \`\`\`json):
       success: false,
       code: 'EVALUATE_INTERNAL_ERROR',
       message: 'Terjadi kesalahan server saat memeriksa jawaban.',
+    })
+  }
+})
+
+// 4A. Ambil Status Evaluasi Otoritatif Satu Tugas (Terlindungi JWT & Anti-Kebocoran Kunci Jawaban)
+app.get('/api/tasks/:taskId/evaluation', verifyAuthToken, async (req, res) => {
+  try {
+    const result = await getTaskEvaluationFromMysql(req.auth.email, req.params.taskId)
+    if (!result.ok) {
+      return res.status(result.status || 404).json({
+        success: false,
+        code: result.code,
+        message: result.message,
+      })
+    }
+    return res.json({
+      success: true,
+      task: result.task,
+      keyUnlocked: result.keyUnlocked,
+      evaluationState: result.evaluationState,
+      questions: result.questions,
+    })
+  } catch (error) {
+    console.error('[Get Task Evaluation Error]:', error?.message || error)
+    return res.status(500).json({
+      success: false,
+      code: 'GET_EVALUATION_FAILED',
+      message: 'Gagal memuat status evaluasi tugas dari server.',
+    })
+  }
+})
+
+// 4B. Perbaiki Jawaban yang Salah & Periksa Ulang dengan Gemini AI (Terlindungi JWT, Kunci Tetap Disembunyikan)
+app.post('/api/tasks/:taskId/retry', verifyAuthToken, async (req, res) => {
+  try {
+    const { corrections } = req.body || {}
+    if (!corrections || typeof corrections !== 'object') {
+      return res.status(400).json({
+        success: false,
+        code: 'INVALID_RETRY_PAYLOAD',
+        message: 'Masukkan jawaban perbaikan terlebih dahulu.',
+      })
+    }
+
+    if (!ai) {
+      return res.status(503).json({
+        success: false,
+        code: 'GEMINI_API_KEY_MISSING',
+        message: 'Layanan pemeriksaan Gemini AI belum terkonfigurasi di server.',
+      })
+    }
+
+    const result = await retryTaskEvaluationInMysql(
+      req.auth.email,
+      req.params.taskId,
+      corrections,
+      async (editedWrongQuestions) => {
+        const qaBlock = editedWrongQuestions
+          .map(
+            (q, idx) =>
+              `${idx + 1}. [ID: ${q.id}]\n   Soal: ${q.question}\n   Kunci Referensi: ${q.correctAnswer}\n   Jawaban Perbaikan Siswa: ${q.userAnswer}`
+          )
+          .join('\n\n')
+
+        const retryPrompt = `Kamu adalah guru pemeriksa jawaban yang objektif dan teliti di EQuest.
+Periksa jawaban perbaikan terbaru siswa terhadap setiap soal di bawah ini secara matematis, logis, dan konseptual.
+
+DAFTAR SOAL PERBAIKAN (${editedWrongQuestions.length} soal):
+${qaBlock}
+
+ATURAN:
+1. Periksa ulang perhitungan/konsep soal secara mandiri.
+2. Set "isCorrect": true HANYA jika jawaban perbaikan siswa benar secara konsep/hasil akhir.
+3. Set "isCorrect": false jika masih salah, meleset, atau belum lengkap.
+4. "aiExplanation": Penjelasan spesifik dalam Bahasa Indonesia (hanya akan disimpan di server sampai finalisasi).
+5. "hint": 1 kalimat singkat.
+
+Kembalikan HANYA JSON Object murni:
+{
+  "evaluations": [
+    {
+      "id": 1,
+      "isCorrect": true,
+      "aiExplanation": "Penjelasan spesifik evaluasi",
+      "hint": "Ringkasan singkat"
+    }
+  ]
+}`
+
+        const response = await generateWithGeminiCascade([{ text: retryPrompt }], 25000)
+        const parsed = parseAiEvaluationObjectSafely(response.text || '')
+        const list = Array.isArray(parsed)
+          ? parsed
+          : Array.isArray(parsed?.evaluations)
+            ? parsed.evaluations
+            : []
+        return list
+      }
+    )
+
+    if (!result.ok) {
+      return res.status(result.status || 400).json({
+        success: false,
+        code: result.code,
+        message: result.message,
+      })
+    }
+
+    return res.json({
+      success: true,
+      keyUnlocked: false,
+      remainingAttempts: result.remainingAttempts,
+      userScore: result.userScore,
+      evaluationState: result.evaluationState,
+      questions: result.questions,
+    })
+  } catch (error) {
+    console.error('[Retry Task Evaluation Error]:', error?.message || error)
+    return res.status(503).json({
+      success: false,
+      code: 'RETRY_EVALUATION_FAILED',
+      message: 'Gagal memeriksa ulang jawaban perbaikan dengan Gemini AI. Silakan coba lagi.',
+    })
+  }
+})
+
+// 4C. Buka Kunci Jawaban Secara Permanen (XP = 0, Terlindungi JWT, Idempotent)
+app.post('/api/tasks/:taskId/reveal-key', verifyAuthToken, async (req, res) => {
+  try {
+    const result = await revealTaskKeyInMysql(req.auth.email, req.params.taskId)
+    if (!result.ok) {
+      return res.status(result.status || 400).json({
+        success: false,
+        code: result.code,
+        message: result.message,
+      })
+    }
+
+    return res.json({
+      success: true,
+      keyUnlocked: true,
+      alreadyFinalized: Boolean(result.alreadyFinalized),
+      earnedXp: result.earnedXp,
+      earnedTickets: result.earnedTickets,
+      evaluationState: result.evaluationState,
+      questions: result.questions,
+    })
+  } catch (error) {
+    console.error('[Reveal Task Key Error]:', error?.message || error)
+    return res.status(500).json({
+      success: false,
+      code: 'REVEAL_KEY_FAILED',
+      message: 'Gagal membuka kunci jawaban di server. Silakan coba kembali.',
+    })
+  }
+})
+
+// 4D. Finalisasi Evaluasi & Ambil Poin secara Atomik & Idempotent (Terlindungi JWT)
+app.post('/api/tasks/:taskId/finalize', verifyAuthToken, async (req, res) => {
+  try {
+    const result = await finalizeTaskEvaluationInMysql(req.auth.email, req.params.taskId)
+    if (!result.ok) {
+      return res.status(result.status || 400).json({
+        success: false,
+        code: result.code,
+        message: result.message,
+      })
+    }
+
+    return res.json({
+      success: true,
+      finalized: true,
+      alreadyFinalized: Boolean(result.alreadyFinalized),
+      keyUnlocked: true,
+      earnedXp: result.earnedXp,
+      earnedTickets: result.earnedTickets,
+      userScore: result.userScore,
+      correctCount: result.correctCount,
+      totalQuestions: result.totalQuestions,
+      stats: result.stats,
+      evaluationState: result.evaluationState,
+      questions: result.questions,
+    })
+  } catch (error) {
+    console.error('[Finalize Task Evaluation Error]:', error?.message || error)
+    return res.status(500).json({
+      success: false,
+      code: 'FINALIZE_EVALUATION_FAILED',
+      message: 'Gagal memfinalisasi hasil evaluasi dan XP di server. Silakan coba lagi tanpa khawatir poin ganda.',
     })
   }
 })

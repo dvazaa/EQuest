@@ -5,6 +5,7 @@ import Navbar from '../components/Navbar.vue'
 import MathRichText from '../components/MathRichText.vue'
 import {
   API_BASE_URL,
+  getAuthHeaders,
   getCurrentUser,
   getUserTasks,
   updateTask,
@@ -197,6 +198,8 @@ async function handleContinue() {
 
     const formData = new FormData()
     formData.append('taskId', String(resolvedTaskId))
+    formData.append('taskName', String(currentTask.value?.name || currentTask.value?.fileName || 'soal_latihan.pdf'))
+    formData.append('taskFileName', String(currentTask.value?.fileName || currentTask.value?.name || 'soal_latihan.pdf'))
     formData.append('questions', JSON.stringify(questionsPayload))
     if (combinedTypedParts.length > 0) {
       formData.append('typedAnswerText', combinedTypedParts.join('\n'))
@@ -215,6 +218,9 @@ async function handleContinue() {
     try {
       const res = await fetch(`${API_BASE_URL}/api/evaluate-answers`, {
         method: 'POST',
+        headers: {
+          ...getAuthHeaders(),
+        },
         body: formData,
         signal: controller.signal,
       })
@@ -248,42 +254,57 @@ async function handleContinue() {
       return
     }
 
-    const evaluatedQuestions = baseQuestions.map((q) => {
+    const serverRemainingAttempts = Number(payload?.evaluationState?.remainingAttempts ?? 2)
+    const wrongNotice =
+      serverRemainingAttempts > 0
+        ? 'Jawaban belum tepat. Kamu masih memiliki kesempatan untuk memperbaikinya.'
+        : 'Jawaban belum tepat.'
+
+    // Simpan HANYA data evaluasi tersensor di state lokal (kunci jawaban & penjelasan AI
+    // tetap disimpan aman di backend sampai finalisasi atau konfirmasi Lihat Kunci Jawaban).
+    const redactedQuestions = baseQuestions.map((q) => {
       const found = payload.evaluations.find((ev) => Number(ev.id) === Number(q.id))
       if (!found || typeof found.isCorrect !== 'boolean') {
         return null
       }
       return {
-        ...q,
+        id: q.id,
+        question: q.question,
         userAnswer:
           String(found.extractedUserAnswer || found.userAnswer || '').trim() ||
           '(Tidak dijawab pada file)',
         isCorrect: Boolean(found.isCorrect),
-        correctAnswer: String(found.correctAnswer || '').trim() || q.correctAnswer,
-        aiFeedback: String(found.aiExplanation || '').trim(),
-        hint:
-          String(found.hint || '').trim() ||
-          (found.isCorrect
-            ? 'Jawabanmu sudah tepat!'
-            : 'Jawaban belum tepat. Periksa pembahasan AI di bawah.'),
+        points: Number(q.points) || 10,
+        hint: found.isCorrect ? 'Jawabanmu sudah tepat!' : wrongNotice,
       }
     })
 
-    if (evaluatedQuestions.some((item) => item === null)) {
+    if (redactedQuestions.some((item) => item === null)) {
       errorMessage.value =
         'Hasil pemeriksaan AI tidak lengkap untuk seluruh nomor soal. Silakan klik Periksa Jawaban sekali lagi.'
       return
     }
 
-    const totalQ = evaluatedQuestions.length || 1
-    const correctQ = evaluatedQuestions.filter((q) => q.isCorrect).length
+    const totalQ = redactedQuestions.length || 1
+    const correctQ = redactedQuestions.filter((q) => q.isCorrect).length
     const calculatedScore = Math.round((correctQ / totalQ) * 100)
 
     updateTask(email, resolvedTaskId, {
-      questions: evaluatedQuestions,
+      questions: redactedQuestions,
+      remainingAttempts: serverRemainingAttempts,
       userScore: calculatedScore,
       directStudy: false,
       hasSubmittedAnswer: true,
+      keyUnlocked: false,
+      evaluationState: payload.evaluationState || {
+        evaluated: true,
+        finalized: false,
+        keyRevealed: false,
+        remainingAttempts: serverRemainingAttempts,
+        earnedXp: 0,
+        earnedTickets: 0,
+        userScore: calculatedScore,
+      },
       answerFileName: selectedFile.value?.name || null,
     })
 

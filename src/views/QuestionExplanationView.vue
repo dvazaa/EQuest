@@ -5,6 +5,7 @@ import Navbar from '../components/Navbar.vue'
 import MathRichText from '../components/MathRichText.vue'
 import {
   API_BASE_URL,
+  getAuthHeaders,
   getCurrentUser,
   getUserTasks,
   DEFAULT_DATABASE_QUESTIONS,
@@ -18,18 +19,39 @@ const currentIndex = ref(Number(route.query.questionIndex || 0))
 
 const currentUser = ref(null)
 const tasks = ref([])
+const serverTask = ref(null)
+const isKeyLocked = ref(false)
 const userPrompt = ref('')
 const isAskingAi = ref(false)
 const aiChatReplies = ref([])
 
-onMounted(() => {
+onMounted(async () => {
   currentUser.value = getCurrentUser()
   if (currentUser.value?.email) {
     tasks.value = getUserTasks(currentUser.value.email)
+    try {
+      const res = await fetch(
+        `${API_BASE_URL}/api/tasks/${encodeURIComponent(String(taskId))}/evaluation`,
+        {
+          method: 'GET',
+          headers: { ...getAuthHeaders() },
+        }
+      )
+      if (res.ok) {
+        const payload = await res.json().catch(() => null)
+        if (payload?.success && payload?.task) {
+          serverTask.value = payload.task
+          isKeyLocked.value = !payload.keyUnlocked
+        }
+      }
+    } catch (_) {
+      // ignore offline
+    }
   }
 })
 
 const task = computed(() => {
+  if (serverTask.value) return serverTask.value
   return tasks.value.find((t) => String(t.id) === String(taskId)) || tasks.value[0] || {
     fileName: 'soal_latihan.pdf',
     questions: DEFAULT_DATABASE_QUESTIONS,
@@ -134,8 +156,33 @@ async function handleAskAi() {
         </p>
       </section>
 
+      <!-- Kunci Jawaban Terkunci Sebelum Finalisasi / Konfirmasi Lihat Kunci -->
+      <div
+        v-if="isKeyLocked"
+        class="mx-auto max-w-xl rounded-3xl border border-[#C5E4FA] bg-white p-6 text-center shadow-2xs space-y-4 sm:p-8"
+      >
+        <div class="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[#EAF5FD] text-xl">
+          🔒
+        </div>
+        <h2 class="text-lg font-semibold text-[#0A2540]">
+          Kunci Jawaban &amp; Penjelasan AI Masih Terkunci
+        </h2>
+        <p class="text-xs text-slate-600 leading-relaxed sm:text-sm">
+          Demi keadilan penilaian, kunci jawaban dan penjelasan AI baru dapat dilihat setelah kamu menyelesaikan evaluasi (<strong>Selesai &amp; Ambil Poin</strong>) atau mengonfirmasi <strong>Lihat Kunci Jawaban</strong> di halaman hasil evaluasi.
+        </p>
+        <div class="pt-2">
+          <button
+            type="button"
+            @click="router.push({ path: '/answer', query: { id: taskId, mode: 'eval' } })"
+            class="rounded-xl bg-[#2D6BE4] px-6 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-blue-700 cursor-pointer"
+          >
+            Kembali ke Halaman Evaluasi
+          </button>
+        </div>
+      </div>
+
       <!-- Layout 3 Kolom: Robot | Main Card | Sidebar Info -->
-      <div class="grid items-start gap-6 lg:grid-cols-[260px_1fr_300px] lg:gap-7">
+      <div v-else class="grid items-start gap-6 lg:grid-cols-[260px_1fr_300px] lg:gap-7">
         <!-- 1. Robot Mascot (Kiri) -->
         <div class="hidden lg:flex items-center justify-center pt-8">
           <img
