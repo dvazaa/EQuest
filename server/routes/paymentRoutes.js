@@ -13,6 +13,7 @@ import {
   isDevSimulatorAllowed,
   listUserTransactions,
   queryMidtransTransactionStatus,
+  reconcilePendingTransactionsForUser,
   resetPremiumStatusForDevTesting,
   resolveCatalogItem,
   sanitizeTransactionForClient,
@@ -36,18 +37,33 @@ router.get('/catalog', (req, res) => {
 })
 
 // 2. Status Premium otoritatif & riwayat transaksi MySQL milik akun yang sedang login
+// Sekaligus merekonsiliasi transaksi pending Midtrans (kecuali ?sync=0) agar Riwayat selalu sinkron!
 router.get('/status', verifyAuthToken, async (req, res) => {
   try {
     const authEmail = normalizeEmail(req.auth?.email)
+    const shouldReconcile = String(req.query?.sync ?? '1') !== '0'
+    let reconciliation = { checked: 0, updated: 0, fulfilled: 0 }
+
+    if (shouldReconcile) {
+      reconciliation = await reconcilePendingTransactionsForUser(authEmail, { maxToCheck: 10 }).catch(
+        (recErr) => {
+          console.warn('Reconcile pending Midtrans warning:', recErr?.message || recErr)
+          return { checked: 0, updated: 0, fulfilled: 0 }
+        }
+      )
+    }
+
     const accData = await getAccountDataFromMysql(authEmail)
     const transactions = await listUserTransactions(authEmail, 30)
     const latestPending =
       transactions.find((t) => !t.fulfilled && t.transactionStatus === 'pending') || null
 
+    res.set('Cache-Control', 'no-store')
     return res.json({
       success: true,
       allowDevReset: isDevResetAllowed(),
       allowDevSimulator: isDevSimulatorAllowed(),
+      reconciliation,
       premium: accData?.premiumInfo || { isPremium: false, premiumPlan: 'free' },
       stats: accData?.data?.stats || null,
       latestPendingTransaction: latestPending,
@@ -287,7 +303,11 @@ router.post('/verify-status', verifyAuthToken, async (req, res) => {
       const fulfilledResult = await fulfillVerifiedTransaction(orderId, {
         source: 'idempotent_read',
       })
-      return res.json(fulfilledResult)
+      const freshTransactions = await listUserTransactions(authEmail, 30)
+      return res.json({
+        ...fulfilledResult,
+        transactions: freshTransactions,
+      })
     }
 
     if (tx.provider === 'dev_simulator') {
@@ -342,7 +362,11 @@ router.post('/verify-status', verifyAuthToken, async (req, res) => {
         midtransTransactionId: midtransData.transaction_id,
         statusCode: midtransData.status_code,
       })
-      return res.json(fulfilled)
+      const freshTransactions = await listUserTransactions(authEmail, 30)
+      return res.json({
+        ...fulfilled,
+        transactions: freshTransactions,
+      })
     }
 
     const updatedTx = await updateTransactionNonFulfilledStatus(orderId, {
@@ -354,6 +378,7 @@ router.post('/verify-status', verifyAuthToken, async (req, res) => {
       source: 'midtrans_status_api',
       reason: verdict.reason,
     })
+    const freshTransactions = await listUserTransactions(authEmail, 30)
 
     return res.json({
       success: true,
@@ -362,6 +387,7 @@ router.post('/verify-status', verifyAuthToken, async (req, res) => {
       orderId,
       transactionStatus: verdict.normalizedStatus,
       transaction: sanitizeTransactionForClient(updatedTx),
+      transactions: freshTransactions,
       message: verdict.reason,
     })
   } catch (err) {
@@ -374,7 +400,8 @@ router.post('/verify-status', verifyAuthToken, async (req, res) => {
 })
 
 // 5. Webhook / HTTP Notification Resmi Midtrans (Validasi SHA-512 Signature Key & Idempotensi MySQL)
-router.post('/midtrans-webhook', async (req, res) => {
+// Mendukung /api/payment/midtrans-webhook dan alias /api/payment/notification
+async function handleMidtransWebhookNotification(req, res) {
   try {
     const body = req.body || {}
     const orderId = String(body.order_id || '').trim()
@@ -487,7 +514,10 @@ router.post('/midtrans-webhook', async (req, res) => {
       message: 'Gagal memproses webhook Midtrans.',
     })
   }
-})
+}
+
+router.post('/midtrans-webhook', handleMidtransWebhookNotification)
+router.post('/notification', handleMidtransWebhookNotification)
 
 // 6. Penyelesaian Simulator Pembayaran KHUSUS Development/Demo
 router.post('/dev-simulate-complete', verifyAuthToken, async (req, res) => {

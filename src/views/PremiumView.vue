@@ -76,9 +76,9 @@ function loadUserData() {
   }
 }
 
-async function syncPaymentStateFromServer() {
+async function syncPaymentStateFromServer(options = {}) {
   if (!currentUser.value?.email) return
-  const statusRes = await fetchPaymentStatusBackend()
+  const statusRes = await fetchPaymentStatusBackend(options)
   if (statusRes?.success) {
     serverAllowDevReset.value = Boolean(statusRes.allowDevReset)
     pendingTransaction.value = statusRes.latestPendingTransaction || null
@@ -88,11 +88,27 @@ async function syncPaymentStateFromServer() {
 }
 
 function getTxStatusBadge(tx) {
-  if (tx?.fulfilled || tx?.transactionStatus === 'settlement' || tx?.transactionStatus === 'capture') {
-    return { label: 'Lunas', cls: 'bg-emerald-100 text-emerald-800' }
+  const st = String(tx?.transactionStatus || '').trim().toLowerCase()
+  if (st === 'refund') {
+    return { label: 'Dikembalikan', cls: 'bg-slate-100 text-slate-700' }
   }
-  if (tx?.transactionStatus === 'pending') {
+  if (st === 'partial_refund') {
+    return { label: 'Refund Sebagian', cls: 'bg-slate-100 text-slate-700' }
+  }
+  if (tx?.fulfilled || st === 'settlement' || st === 'capture') {
+    return { label: 'Berhasil', cls: 'bg-emerald-100 text-emerald-800' }
+  }
+  if (st === 'pending' || st === 'authorize' || st === 'challenge') {
     return { label: 'Pending', cls: 'bg-amber-100 text-amber-800' }
+  }
+  if (st === 'expire') {
+    return { label: 'Kedaluwarsa', cls: 'bg-rose-100 text-rose-700' }
+  }
+  if (st === 'cancel') {
+    return { label: 'Dibatalkan', cls: 'bg-rose-100 text-rose-700' }
+  }
+  if (st === 'deny' || st === 'failure') {
+    return { label: 'Ditolak', cls: 'bg-rose-100 text-rose-700' }
   }
   return { label: tx?.transactionStatus || 'Dibatalkan', cls: 'bg-rose-100 text-rose-700' }
 }
@@ -288,10 +304,33 @@ async function verifyOrderWithBackendAndUpdateUi(targetOrderId, triggerSource = 
     const verifyRes = await verifyPaymentStatusBackend(targetOrderId)
     userStats.value = getUserStats(currentUser.value.email)
 
+    // Segera perbarui daftar Riwayat Transaksi dari respons otoritatif backend
+    if (Array.isArray(verifyRes?.transactions)) {
+      paymentTransactions.value = verifyRes.transactions
+    } else if (verifyRes?.transaction?.orderId) {
+      const idx = paymentTransactions.value.findIndex(
+        (t) => t.orderId === verifyRes.transaction.orderId
+      )
+      if (idx !== -1) {
+        const nextList = [...paymentTransactions.value]
+        nextList[idx] = { ...nextList[idx], ...verifyRes.transaction }
+        paymentTransactions.value = nextList
+      }
+    }
+
     if (verifyRes?.paymentState === 'paid' && verifyRes?.checkoutResult) {
       pendingTransaction.value = null
       checkoutResult.value = verifyRes.checkoutResult
-      pageNotice.value = ''
+      if (!selectedPlan.value) {
+        selectedPlan.value = {
+          id: verifyRes.checkoutResult.planId || verifyRes.checkoutResult.packId || 'monthly',
+          name: verifyRes.checkoutResult.planName || 'Transaksi EQuest',
+          price: '',
+          bonusTickets: Number(verifyRes.checkoutResult.bonusTickets || 0),
+          bonusXp: Number(verifyRes.checkoutResult.bonusXp || 0),
+        }
+      }
+      pageNotice.value = `Pembayaran (${targetOrderId}) telah terverifikasi Berhasil dan tersimpan di riwayat transaksi.`
       checkoutStep.value = 'success'
       showCheckoutModal.value = true
       return
@@ -311,11 +350,11 @@ async function verifyOrderWithBackendAndUpdateUi(targetOrderId, triggerSource = 
       return
     }
 
-    if (verifyRes?.paymentState === 'failed') {
+    if (verifyRes?.paymentState === 'failed' || verifyRes?.paymentState === 'refunded') {
       pendingTransaction.value = null
       pageNotice.value =
         verifyRes.message ||
-        `Pembayaran (${targetOrderId}) gagal, dibatalkan, atau kedaluwarsa. Paket tidak diaktifkan.`
+        `Pembayaran (${targetOrderId}) gagal, dibatalkan, kedaluwarsa, atau dikembalikan. Paket tidak diaktifkan.`
       return
     }
 
@@ -331,7 +370,7 @@ async function verifyOrderWithBackendAndUpdateUi(targetOrderId, triggerSource = 
     }
   } finally {
     isCheckingOrderStatus.value = false
-    await syncPaymentStateFromServer()
+    await syncPaymentStateFromServer({ sync: false })
   }
 }
 

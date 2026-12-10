@@ -253,11 +253,19 @@ export function classifyMidtransStatus(midtransPayload = {}) {
     }
   }
 
-  if (
-    ['deny', 'cancel', 'expire', 'failure', 'refund', 'partial_refund', 'chargeback'].includes(
-      txStatus
-    )
-  ) {
+  if (txStatus === 'refund' || txStatus === 'partial_refund') {
+    return {
+      paymentState: 'refunded',
+      normalizedStatus: txStatus,
+      shouldFulfill: false,
+      reason:
+        txStatus === 'partial_refund'
+          ? 'Transaksi mengalami pengembalian dana sebagian (partial_refund).'
+          : 'Dana transaksi telah dikembalikan (refund).',
+    }
+  }
+
+  if (['deny', 'cancel', 'expire', 'failure', 'chargeback'].includes(txStatus)) {
     return {
       paymentState: 'failed',
       normalizedStatus: txStatus,
@@ -453,16 +461,21 @@ export async function fulfillVerifiedTransaction(orderId, verificationMeta = {})
 
     if (tx.fulfilled) {
       alreadyFulfilled = true
+      const healedStatus =
+        tx.transactionStatus === 'pending' || !tx.transactionStatus
+          ? verificationMeta.rawStatus || 'settlement'
+          : tx.transactionStatus
       await conn.query(
         `UPDATE \`payment_transactions\`
-         SET \`webhook_delivery_count\` = \`webhook_delivery_count\` + 1,
+         SET \`transaction_status\` = ?,
+             \`webhook_delivery_count\` = \`webhook_delivery_count\` + 1,
              \`last_duplicate_notification_at\` = ?
          WHERE \`order_id\` = ?`,
-        [nowDt, cleanOrderId]
+        [healedStatus, nowDt, cleanOrderId]
       )
       await conn.commit()
       summary = tx.fulfillmentSummary
-      finalTx = tx
+      finalTx = { ...tx, transactionStatus: healedStatus }
     } else {
       const [stRows] = await conn.query(
         'SELECT * FROM `user_stats` WHERE `user_id` = ? FOR UPDATE',
@@ -692,19 +705,30 @@ export async function updateTransactionNonFulfilledStatus(orderId, statusUpdate 
   const cleanOrderId = String(orderId || '').trim()
   const existing = await getTransactionByOrderId(cleanOrderId)
   if (!existing) return null
-  if (existing.fulfilled) return existing
+
+  const normalizedNext = String(statusUpdate.normalizedStatus || existing.transactionStatus || 'pending')
+    .trim()
+    .toLowerCase()
+  const isRefundStatus = normalizedNext === 'refund' || normalizedNext === 'partial_refund'
+
+  // Transaksi yang sudah lunas tidak boleh diturunkan kembali ke pending/expire/cancel,
+  // kecuali pembaruan resmi refund / partial_refund dari Midtrans.
+  if (existing.fulfilled && !isRefundStatus) {
+    return existing
+  }
 
   const nextHistory = [
     ...existing.statusHistory,
     {
       at: new Date().toISOString(),
-      status: statusUpdate.normalizedStatus || existing.transactionStatus,
+      status: normalizedNext,
       source: statusUpdate.source || 'midtrans',
       note: statusUpdate.reason || null,
     },
   ]
 
   const db = getDbPool()
+  const whereClause = isRefundStatus ? 'WHERE `order_id` = ?' : 'WHERE `order_id` = ? AND `fulfilled` = 0'
   await db.query(
     `UPDATE \`payment_transactions\`
      SET \`transaction_status\` = ?,
@@ -713,9 +737,9 @@ export async function updateTransactionNonFulfilledStatus(orderId, statusUpdate 
          \`midtrans_transaction_id\` = COALESCE(?, \`midtrans_transaction_id\`),
          \`status_code\` = COALESCE(?, \`status_code\`),
          \`status_history_json\` = ?
-     WHERE \`order_id\` = ? AND \`fulfilled\` = 0`,
+     ${whereClause}`,
     [
-      statusUpdate.normalizedStatus || existing.transactionStatus || 'pending',
+      normalizedNext,
       statusUpdate.fraudStatus ?? null,
       statusUpdate.paymentType ?? null,
       statusUpdate.midtransTransactionId ?? null,
@@ -740,6 +764,8 @@ export async function queryMidtransTransactionStatus(orderId, customFetch = fetc
 
   const authHeader = Buffer.from(`${cfg.serverKey}:`).toString('base64')
   const url = `${cfg.coreStatusBaseUrl}/${encodeURIComponent(orderId)}/status`
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 8000)
 
   try {
     const resp = await customFetch(url, {
@@ -749,6 +775,7 @@ export async function queryMidtransTransactionStatus(orderId, customFetch = fetc
         'Content-Type': 'application/json',
         Authorization: `Basic ${authHeader}`,
       },
+      signal: controller.signal,
     })
 
     const text = await resp.text()
@@ -778,10 +805,91 @@ export async function queryMidtransTransactionStatus(orderId, customFetch = fetc
   } catch (err) {
     return {
       ok: false,
-      code: 'MIDTRANS_NETWORK_ERROR',
+      code: err?.name === 'AbortError' ? 'MIDTRANS_TIMEOUT' : 'MIDTRANS_NETWORK_ERROR',
       message: `Gagal menghubungi Midtrans Sandbox Status API: ${err.message}`,
     }
+  } finally {
+    clearTimeout(timer)
   }
+}
+
+/**
+ * Merekonsiliasi transaksi Midtrans milik pengguna yang masih berstatus `pending` di MySQL
+ * terhadap Midtrans Status API (menggunakan Server Key backend, idempotent, & tervalidasi).
+ */
+export async function reconcilePendingTransactionsForUser(
+  email,
+  { maxToCheck = 8, customFetch = fetch } = {}
+) {
+  const normalized = normalizeEmail(email)
+  if (!normalized) return { checked: 0, updated: 0, fulfilled: 0 }
+
+  const cfg = getMidtransConfig()
+  if (!cfg.hasValidKeys) {
+    return { checked: 0, updated: 0, fulfilled: 0 }
+  }
+
+  const db = getDbPool()
+  const [pendingRows] = await db.query(
+    `SELECT * FROM \`payment_transactions\`
+     WHERE \`user_email\` = ?
+       AND \`fulfilled\` = 0
+       AND \`transaction_status\` IN ('pending', 'authorize', 'challenge')
+       AND \`provider\` <> 'dev_simulator'
+     ORDER BY \`created_at\` DESC, \`id\` DESC
+     LIMIT ?`,
+    [normalized, Math.max(1, Math.min(20, Number(maxToCheck) || 8))]
+  )
+
+  let checked = 0
+  let updated = 0
+  let fulfilledCount = 0
+
+  for (const row of pendingRows) {
+    const tx = mapTransactionRow(row)
+    if (!tx || tx.fulfilled) continue
+    checked += 1
+
+    const statusResp = await queryMidtransTransactionStatus(tx.orderId, customFetch)
+    if (!statusResp.ok || !statusResp.data) continue
+
+    const mData = statusResp.data
+    if (String(mData.status_code || '') === '404' || !mData.order_id) {
+      continue
+    }
+    if (String(mData.order_id) !== tx.orderId) continue
+    const returnedAmount = Math.round(Number(mData.gross_amount))
+    if (!Number.isFinite(returnedAmount) || returnedAmount !== tx.grossAmount) continue
+
+    const verdict = classifyMidtransStatus(mData)
+    if (verdict.shouldFulfill) {
+      const fulfilled = await fulfillVerifiedTransaction(tx.orderId, {
+        source: 'midtrans_auto_reconcile',
+        rawStatus: mData.transaction_status,
+        fraudStatus: mData.fraud_status,
+        paymentType: mData.payment_type,
+        midtransTransactionId: mData.transaction_id,
+        statusCode: mData.status_code,
+      })
+      if (fulfilled?.success) {
+        updated += 1
+        if (!fulfilled.alreadyFulfilled) fulfilledCount += 1
+      }
+    } else if (verdict.normalizedStatus && verdict.normalizedStatus !== tx.transactionStatus) {
+      await updateTransactionNonFulfilledStatus(tx.orderId, {
+        normalizedStatus: verdict.normalizedStatus,
+        fraudStatus: mData.fraud_status || null,
+        paymentType: mData.payment_type || null,
+        midtransTransactionId: mData.transaction_id || null,
+        statusCode: mData.status_code || null,
+        source: 'midtrans_auto_reconcile',
+        reason: verdict.reason,
+      })
+      updated += 1
+    }
+  }
+
+  return { checked, updated, fulfilled: fulfilledCount }
 }
 
 /**

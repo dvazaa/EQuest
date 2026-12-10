@@ -2315,15 +2315,17 @@ function applyAuthoritativePaymentStatsFromServer(email, serverStats, serverHist
   return merged
 }
 
-export async function fetchPaymentStatusBackend() {
+export async function fetchPaymentStatusBackend({ sync = true } = {}) {
   const user = getCurrentUser()
   const token = getAuthToken()
   if (!user?.email || !token) {
     return { success: false, authenticated: false }
   }
   try {
-    const resp = await fetch(`${API_BASE_URL}/api/payment/status`, {
+    const query = sync ? '?sync=1' : '?sync=0'
+    const resp = await fetch(`${API_BASE_URL}/api/payment/status${query}`, {
       method: 'GET',
+      cache: 'no-store',
       headers: {
         ...getAuthHeaders(),
       },
