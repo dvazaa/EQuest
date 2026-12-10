@@ -971,9 +971,27 @@ app.put('/api/profile/showcase', verifyAuthToken, async (req, res) => {
 // BLIND BOX AUTHORITATIVE BACKEND DRAW (TIDAK MENGUBAH PELUANG & ANTI-MANIPULASI)
 // ============================================================================
 let cachedServerFiguresCatalog = null
+function resolveServerFiguresCatalogPath() {
+  const primaryServerPath = path.resolve(__dirname, 'config', 'figureGlbMetadata.json')
+  if (fs.existsSync(primaryServerPath)) {
+    return primaryServerPath
+  }
+
+  const fallbackFrontendPath = path.resolve(__dirname, '..', 'src', 'utils', 'figureGlbMetadata.json')
+  if (fs.existsSync(fallbackFrontendPath)) {
+    return fallbackFrontendPath
+  }
+
+  const notFoundErr = new Error(
+    'File katalog figur 3D (figureGlbMetadata.json) tidak ditemukan di server/config maupun src/utils.'
+  )
+  notFoundErr.code = 'FIGURE_CATALOG_NOT_FOUND'
+  throw notFoundErr
+}
+
 function getServerFiguresCatalog() {
   if (!cachedServerFiguresCatalog) {
-    const metaPath = path.resolve(__dirname, '..', 'src', 'utils', 'figureGlbMetadata.json')
+    const metaPath = resolveServerFiguresCatalogPath()
     const raw = JSON.parse(fs.readFileSync(metaPath, 'utf-8'))
     cachedServerFiguresCatalog = Object.values(raw.figures || {}).sort(
       (a, b) => Number(a.slotNumber || 0) - Number(b.slotNumber || 0)
@@ -1163,10 +1181,17 @@ app.post('/api/blind-box/open', verifyAuthToken, async (req, res) => {
       },
     })
   } catch (err) {
-    await conn.rollback()
-    console.error('Blind Box open MySQL error:', err.message)
+    await conn.rollback().catch(() => {})
+    console.error('[Blind Box Open Error] Gagal memproses pembukaan Blind Box:', {
+      errorCode: err?.code || 'UNKNOWN',
+      errno: err?.errno ?? null,
+      sqlState: err?.sqlState || null,
+      userId,
+      message: err?.message || String(err),
+    })
     return res.status(500).json({
       success: false,
+      code: err?.code || 'BLIND_BOX_OPEN_FAILED',
       message: 'Gagal membuka Mystery Blind Box di server.',
     })
   } finally {
