@@ -159,6 +159,18 @@ export function computeMidtransSignature(orderId, statusCode, grossAmount, serve
   return crypto.createHash('sha512').update(payload, 'utf-8').digest('hex')
 }
 
+export function isMidtransTestNotificationOrderId(orderId) {
+  return /^payment_notif_test_/i.test(String(orderId || '').trim())
+}
+
+export function verifyMidtransMerchantId(receivedMerchantId) {
+  const configuredMerchantId = (process.env.MIDTRANS_MERCHANT_ID || '').trim()
+  if (!configuredMerchantId) return true
+  const received = String(receivedMerchantId || '').trim()
+  if (!received) return false
+  return configuredMerchantId === received
+}
+
 export function verifyMidtransWebhookSignature({
   orderId,
   statusCode,
@@ -436,7 +448,9 @@ export async function fulfillVerifiedTransaction(orderId, verificationMeta = {})
     return { success: false, code: 'TRANSACTION_NOT_FOUND', message: 'Transaksi tidak ditemukan.' }
   }
 
-  await recordDailyLoginStreak(existingTx.userEmail)
+  await recordDailyLoginStreak(existingTx.userEmail).catch((streakErr) => {
+    console.warn('[Midtrans Fulfill] Non-fatal streak update warning:', streakErr?.message || streakErr)
+  })
 
   const conn = await db.getConnection()
   let alreadyFulfilled = false
@@ -851,15 +865,41 @@ export async function reconcilePendingTransactionsForUser(
     checked += 1
 
     const statusResp = await queryMidtransTransactionStatus(tx.orderId, customFetch)
-    if (!statusResp.ok || !statusResp.data) continue
+    if (!statusResp.ok || !statusResp.data) {
+      console.warn(
+        '[Midtrans Reconcile] Gagal query status Midtrans:',
+        JSON.stringify({
+          orderId: tx.orderId,
+          code: statusResp.code || 'UNKNOWN',
+          httpStatus: statusResp.httpStatus || null,
+        })
+      )
+      continue
+    }
 
     const mData = statusResp.data
     if (String(mData.status_code || '') === '404' || !mData.order_id) {
       continue
     }
-    if (String(mData.order_id) !== tx.orderId) continue
+    if (String(mData.order_id) !== tx.orderId) {
+      console.warn(
+        '[Midtrans Reconcile] Order ID mismatch:',
+        JSON.stringify({ expectedOrderId: tx.orderId, returnedOrderId: String(mData.order_id) })
+      )
+      continue
+    }
     const returnedAmount = Math.round(Number(mData.gross_amount))
-    if (!Number.isFinite(returnedAmount) || returnedAmount !== tx.grossAmount) continue
+    if (!Number.isFinite(returnedAmount) || returnedAmount !== tx.grossAmount) {
+      console.warn(
+        '[Midtrans Reconcile] Gross amount mismatch:',
+        JSON.stringify({
+          orderId: tx.orderId,
+          expectedAmount: tx.grossAmount,
+          returnedAmount: mData.gross_amount,
+        })
+      )
+      continue
+    }
 
     const verdict = classifyMidtransStatus(mData)
     if (verdict.shouldFulfill) {
@@ -874,6 +914,14 @@ export async function reconcilePendingTransactionsForUser(
       if (fulfilled?.success) {
         updated += 1
         if (!fulfilled.alreadyFulfilled) fulfilledCount += 1
+        console.info(
+          '[Midtrans Reconcile] Transaksi tersinkronisasi:',
+          JSON.stringify({
+            orderId: tx.orderId,
+            status: mData.transaction_status,
+            alreadyFulfilled: Boolean(fulfilled.alreadyFulfilled),
+          })
+        )
       }
     } else if (verdict.normalizedStatus && verdict.normalizedStatus !== tx.transactionStatus) {
       await updateTransactionNonFulfilledStatus(tx.orderId, {
@@ -886,6 +934,14 @@ export async function reconcilePendingTransactionsForUser(
         reason: verdict.reason,
       })
       updated += 1
+      console.info(
+        '[Midtrans Reconcile] Status non-paid diperbarui:',
+        JSON.stringify({
+          orderId: tx.orderId,
+          previousStatus: tx.transactionStatus,
+          nextStatus: verdict.normalizedStatus,
+        })
+      )
     }
   }
 

@@ -11,6 +11,7 @@ import {
   getTransactionByOrderId,
   isDevResetAllowed,
   isDevSimulatorAllowed,
+  isMidtransTestNotificationOrderId,
   listUserTransactions,
   queryMidtransTransactionStatus,
   reconcilePendingTransactionsForUser,
@@ -18,6 +19,7 @@ import {
   resolveCatalogItem,
   sanitizeTransactionForClient,
   updateTransactionNonFulfilledStatus,
+  verifyMidtransMerchantId,
   verifyMidtransWebhookSignature,
 } from '../utils/paymentService.js'
 
@@ -402,15 +404,39 @@ router.post('/verify-status', verifyAuthToken, async (req, res) => {
 // 5. Webhook / HTTP Notification Resmi Midtrans (Validasi SHA-512 Signature Key & Idempotensi MySQL)
 // Mendukung /api/payment/midtrans-webhook dan alias /api/payment/notification
 async function handleMidtransWebhookNotification(req, res) {
-  try {
-    const body = req.body || {}
-    const orderId = String(body.order_id || '').trim()
-    const statusCode = String(body.status_code || '').trim()
-    const grossAmountRaw = String(body.gross_amount || '').trim()
-    const signatureKey = String(body.signature_key || '').trim()
-    const transactionStatus = String(body.transaction_status || '').trim()
+  const startedAt = Date.now()
+  const body = req.body && typeof req.body === 'object' ? req.body : {}
+  const orderId = String(body.order_id || '').trim()
+  const statusCode = String(body.status_code || '').trim()
+  const grossAmountRaw = String(body.gross_amount || '').trim()
+  const signatureKey = String(body.signature_key || '').trim()
+  const transactionStatus = String(body.transaction_status || '').trim()
+  const fraudStatus = String(body.fraud_status || '').trim()
+  const paymentType = String(body.payment_type || '').trim()
+  const merchantId = String(body.merchant_id || '').trim()
 
+  const logWebhook = (level, event, extra = {}) => {
+    const payload = {
+      event,
+      route: req.path,
+      orderId: orderId || null,
+      transactionStatus: transactionStatus || null,
+      fraudStatus: fraudStatus || null,
+      statusCode: statusCode || null,
+      grossAmount: grossAmountRaw || null,
+      paymentType: paymentType || null,
+      durationMs: Date.now() - startedAt,
+      ...extra,
+    }
+    const line = `[Midtrans Webhook] ${JSON.stringify(payload)}`
+    if (level === 'error') console.error(line)
+    else if (level === 'warn') console.warn(line)
+    else console.info(line)
+  }
+
+  try {
     if (!orderId || !statusCode || !grossAmountRaw || !signatureKey || !transactionStatus) {
+      logWebhook('warn', 'REJECTED', { httpStatus: 400, code: 'INCOMPLETE_NOTIFICATION' })
       return res.status(400).json({
         received: false,
         code: 'INCOMPLETE_NOTIFICATION',
@@ -420,6 +446,7 @@ async function handleMidtransWebhookNotification(req, res) {
 
     const midtransCfg = getMidtransConfig()
     if (!midtransCfg.serverKey) {
+      logWebhook('error', 'REJECTED', { httpStatus: 503, code: 'MIDTRANS_KEY_UNCONFIGURED' })
       return res.status(503).json({
         received: false,
         code: 'MIDTRANS_KEY_UNCONFIGURED',
@@ -436,6 +463,11 @@ async function handleMidtransWebhookNotification(req, res) {
     })
 
     if (!isAuthentic) {
+      logWebhook('warn', 'REJECTED', {
+        httpStatus: 401,
+        code: 'INVALID_MIDTRANS_SIGNATURE',
+        isProductionMode: midtransCfg.isProduction,
+      })
       return res.status(401).json({
         received: false,
         code: 'INVALID_MIDTRANS_SIGNATURE',
@@ -443,8 +475,37 @@ async function handleMidtransWebhookNotification(req, res) {
       })
     }
 
+    if (!verifyMidtransMerchantId(merchantId)) {
+      logWebhook('warn', 'REJECTED', {
+        httpStatus: 401,
+        code: 'INVALID_MIDTRANS_MERCHANT',
+      })
+      return res.status(401).json({
+        received: false,
+        code: 'INVALID_MIDTRANS_MERCHANT',
+        message: 'Merchant ID notifikasi Midtrans tidak cocok.',
+      })
+    }
+
+    // Penanganan resmi Test Notification dari Midtrans Dashboard (order_id berawalan payment_notif_test_)
+    // Hanya diterima setelah signature SHA-512 valid, dan tidak pernah memberikan entitlement apa pun.
+    if (isMidtransTestNotificationOrderId(orderId)) {
+      logWebhook('info', 'TEST_NOTIFICATION_VERIFIED', { httpStatus: 200, testNotification: true })
+      return res.status(200).json({
+        received: true,
+        success: true,
+        testNotification: true,
+        orderId,
+        message: 'Midtrans test notification diterima dan terverifikasi.',
+      })
+    }
+
     const tx = await getTransactionByOrderId(orderId)
     if (!tx) {
+      logWebhook('warn', 'REJECTED', {
+        httpStatus: 404,
+        code: 'TRANSACTION_NOT_FOUND',
+      })
       return res.status(404).json({
         received: false,
         code: 'TRANSACTION_NOT_FOUND',
@@ -453,6 +514,10 @@ async function handleMidtransWebhookNotification(req, res) {
     }
 
     if (tx.provider === 'dev_simulator') {
+      logWebhook('warn', 'REJECTED', {
+        httpStatus: 400,
+        code: 'INVALID_TRANSACTION_PROVIDER',
+      })
       return res.status(400).json({
         received: false,
         code: 'INVALID_TRANSACTION_PROVIDER',
@@ -462,6 +527,11 @@ async function handleMidtransWebhookNotification(req, res) {
 
     const parsedGross = Math.round(Number(grossAmountRaw))
     if (!Number.isFinite(parsedGross) || parsedGross !== tx.grossAmount) {
+      logWebhook('warn', 'REJECTED', {
+        httpStatus: 400,
+        code: 'GROSS_AMOUNT_MISMATCH',
+        expectedAmount: tx.grossAmount,
+      })
       return res.status(400).json({
         received: false,
         code: 'GROSS_AMOUNT_MISMATCH',
@@ -480,7 +550,13 @@ async function handleMidtransWebhookNotification(req, res) {
         statusCode: body.status_code,
       })
 
-      return res.json({
+      logWebhook('info', fulfilled.alreadyFulfilled ? 'DUPLICATE_IDEMPOTENT' : 'FULFILLED', {
+        httpStatus: 200,
+        paymentState: 'paid',
+        alreadyFulfilled: Boolean(fulfilled.alreadyFulfilled),
+      })
+
+      return res.status(200).json({
         received: true,
         success: true,
         orderId,
@@ -499,7 +575,13 @@ async function handleMidtransWebhookNotification(req, res) {
       reason: verdict.reason,
     })
 
-    return res.json({
+    logWebhook('info', 'STATUS_UPDATED', {
+      httpStatus: 200,
+      paymentState: verdict.paymentState,
+      normalizedStatus: verdict.normalizedStatus,
+    })
+
+    return res.status(200).json({
       received: true,
       success: true,
       orderId,
@@ -508,7 +590,11 @@ async function handleMidtransWebhookNotification(req, res) {
       alreadyFulfilled: false,
     })
   } catch (err) {
-    console.error('Midtrans webhook error:', err.message)
+    logWebhook('error', 'INTERNAL_ERROR', {
+      httpStatus: 500,
+      errorCode: err?.code || null,
+      errorMessage: err?.message || 'Unknown error',
+    })
     return res.status(500).json({
       received: false,
       message: 'Gagal memproses webhook Midtrans.',
