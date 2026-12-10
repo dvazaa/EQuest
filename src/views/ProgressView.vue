@@ -1,11 +1,12 @@
 <script setup>
-import { computed, ref, onMounted } from 'vue'
+import { computed, ref, onMounted, onUnmounted } from 'vue'
 import Navbar from '../components/Navbar.vue'
+import LeaderboardSection from '../components/LeaderboardSection.vue'
 import {
   getCurrentUser,
   getUserStats,
+  hydrateAccountFromServer,
   checkAndUpdateDailyStreak,
-  simulateNextDayStreak,
   getLeaderboard,
   getRankTier,
 } from '../utils/equestState'
@@ -16,10 +17,14 @@ const streakReminder = ref(null)
 const showStreakNotice = ref(true)
 const leaderboard = ref([])
 
+function refreshLeaderboard() {
+  leaderboard.value = getLeaderboard(currentUser.value?.email || '')
+}
+
 function loadData() {
   currentUser.value = getCurrentUser()
   if (currentUser.value?.email) {
-    streakReminder.value = checkAndUpdateDailyStreak(currentUser.value.email)
+    streakReminder.value = checkAndUpdateDailyStreak(currentUser.value.email, { skipServerSync: true })
     userStats.value = getUserStats(currentUser.value.email)
     leaderboard.value = getLeaderboard(currentUser.value.email)
   } else {
@@ -30,18 +35,29 @@ function loadData() {
   window.dispatchEvent(new Event('equest-stats-updated'))
 }
 
-onMounted(() => {
+function syncStatsFromStore() {
+  currentUser.value = getCurrentUser()
+  if (currentUser.value?.email) {
+    streakReminder.value = checkAndUpdateDailyStreak(currentUser.value.email, { skipServerSync: true })
+    userStats.value = getUserStats(currentUser.value.email)
+    leaderboard.value = getLeaderboard(currentUser.value.email)
+  }
+}
+
+onMounted(async () => {
   loadData()
+  window.addEventListener('equest-leaderboard-updated', refreshLeaderboard)
+  window.addEventListener('equest-stats-updated', syncStatsFromStore)
+  if (currentUser.value?.email) {
+    await hydrateAccountFromServer(currentUser.value.email)
+    syncStatsFromStore()
+  }
 })
 
-function handleSimulateNextDay() {
-  if (!currentUser.value?.email) return
-  streakReminder.value = simulateNextDayStreak(currentUser.value.email)
-  userStats.value = getUserStats(currentUser.value.email)
-  leaderboard.value = getLeaderboard(currentUser.value.email)
-  showStreakNotice.value = true
-  window.dispatchEvent(new Event('equest-stats-updated'))
-}
+onUnmounted(() => {
+  window.removeEventListener('equest-leaderboard-updated', refreshLeaderboard)
+  window.removeEventListener('equest-stats-updated', syncStatsFromStore)
+})
 
 const badges = computed(() => {
   const list = userStats.value?.badges || []
@@ -113,7 +129,7 @@ const badgePalettes = {
   <div class="min-h-screen bg-[#D8EDFB] text-[#0f2852] font-sans antialiased">
     <Navbar />
 
-    <main class="mx-auto max-w-[1200px] px-6 pb-14 pt-6 space-y-6">
+    <main class="mx-auto max-w-[1200px] px-4 pb-14 pt-6 space-y-6 sm:px-6">
       <!-- Header -->
       <section class="flex flex-wrap items-center justify-between gap-4">
         <div>
@@ -124,15 +140,6 @@ const badgePalettes = {
             Pantau perkembangan streak harian, lencana pencapaian, dan posisimu di papan peringkat.
           </p>
         </div>
-
-        <button
-          v-if="currentUser"
-          type="button"
-          @click="handleSimulateNextDay"
-          class="rounded-xl border border-[#B8DCFA] bg-white px-4 py-2 text-xs font-medium text-[#2D6BE4] shadow-2xs transition hover:bg-[#EAF5FD] cursor-pointer"
-        >
-          Simulasi Hari Berikutnya (+1 Streak)
-        </button>
       </section>
 
       <!-- Notifikasi Streak Harian (Tema Biru & Bisa Di-Close) -->
@@ -172,9 +179,9 @@ const badgePalettes = {
       </section>
 
       <!-- Bar Ringkasan Statistik (1 Container Simpel) -->
-      <section class="rounded-2xl border border-[#C5E4FA] bg-white px-6 py-4 shadow-2xs">
-        <div class="grid grid-cols-2 divide-y divide-slate-100 sm:grid-cols-3 sm:divide-y-0 sm:divide-x lg:grid-cols-5">
-          <div class="py-2 sm:px-4 first:pl-0">
+      <section class="rounded-2xl border border-[#C5E4FA] bg-white px-4 py-4 shadow-2xs sm:px-6">
+        <div class="grid grid-cols-2 gap-x-4 divide-y divide-slate-100 sm:grid-cols-3 sm:gap-x-0 sm:divide-y-0 sm:divide-x lg:grid-cols-5">
+          <div class="py-2 sm:px-4 sm:first:pl-0">
             <p class="text-xs text-slate-500">Total XP</p>
             <p class="mt-0.5 text-xl font-semibold text-[#0A2540] sm:text-2xl">
               {{ userStats?.xp ?? 0 }}
@@ -365,82 +372,11 @@ const badgePalettes = {
       </section>
 
       <!-- Papan Peringkat Pengguna (Leaderboard) -->
-      <section id="peringkat" class="rounded-2xl border border-[#C5E4FA] bg-white p-6 shadow-2xs sm:p-7">
-        <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
-          <div>
-            <h2 class="text-base font-semibold text-[#0A2540] sm:text-lg">
-              Papan Peringkat Pengguna
-            </h2>
-            <p class="mt-0.5 text-xs text-slate-500">
-              Peringkat disusun berdasarkan Total XP, soal selesai, dan streak belajar harian.
-            </p>
-          </div>
-          <span class="rounded-full bg-[#EAF5FD] px-3.5 py-1 text-xs font-medium text-[#2D6BE4]">
-            Peringkat Kamu: #{{ currentUserRank }} ({{ currentUserTier.label }})
-          </span>
-        </div>
-
-        <div class="mt-4 divide-y divide-slate-100">
-          <div
-            v-for="item in leaderboard"
-            :key="item.email"
-            class="flex flex-wrap items-center justify-between gap-3 rounded-xl px-3.5 py-3 transition"
-            :class="item.isCurrentUser ? 'bg-[#EAF5FD]/80' : 'hover:bg-slate-50/70'"
-          >
-            <div class="flex items-center gap-3">
-              <span
-                class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-xs font-semibold"
-                :class="
-                  item.rank <= 3
-                    ? 'bg-[#2D6BE4] text-white'
-                    : 'bg-slate-100 text-slate-600'
-                "
-              >
-                #{{ item.rank }}
-              </span>
-
-              <div
-                class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-white"
-                :class="item.isCurrentUser ? 'bg-[#2D6BE4]' : 'bg-slate-500'"
-              >
-                {{ item.name?.charAt(0).toUpperCase() || 'U' }}
-              </div>
-
-              <div>
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <p class="text-sm font-medium text-[#0A2540]">
-                    {{ item.name }}
-                  </p>
-                  <span
-                    v-if="item.isCurrentUser"
-                    class="rounded-full bg-[#2D6BE4] px-2 py-0.5 text-[10px] font-medium text-white"
-                  >
-                    Kamu
-                  </span>
-                  <span class="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600">
-                    {{ item.tierLabel }}
-                  </span>
-                </div>
-                <p class="text-[11px] text-slate-400">
-                  {{ item.email }}
-                </p>
-              </div>
-            </div>
-
-            <div class="flex flex-wrap items-center gap-2.5 text-xs">
-              <span class="rounded-lg bg-[#EAF5FD] px-2.5 py-1 font-medium text-[#2D6BE4]">
-                {{ item.streak }} hari streak
-              </span>
-              <span class="rounded-lg bg-emerald-50 px-2.5 py-1 font-medium text-emerald-700">
-                {{ item.soalSelesai }} soal
-              </span>
-              <span class="min-w-[72px] text-right text-sm font-semibold text-[#0A2540]">
-                {{ item.xp }} XP
-              </span>
-            </div>
-          </div>
-        </div>
-      </section>
+      <LeaderboardSection
+        :current-user-email="currentUser?.email || ''"
+        title="Papan Peringkat Pengguna"
+        subtitle="Peringkat disusun berdasarkan Total XP, soal selesai, dan streak belajar harian. Klik nama untuk membuka profil."
+      />
     </main>
   </div>
 </template>

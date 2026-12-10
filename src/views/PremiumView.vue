@@ -5,16 +5,24 @@ import Navbar from '../components/Navbar.vue'
 import {
   getCurrentUser,
   getUserStats,
-  activatePremiumPlan,
-  cancelPremiumPlan,
   TICKET_PACKS,
-  purchaseTicketPack,
+  fetchPaymentStatusBackend,
+  createMidtransTransactionBackend,
+  verifyPaymentStatusBackend,
+  completeDevSimulatorPaymentBackend,
+  resetPremiumDevBackend,
 } from '../utils/equestState'
 
 const router = useRouter()
 
 const currentUser = ref(null)
 const userStats = ref(null)
+const isFrontendDevMode = import.meta.env.DEV === true
+const serverAllowDevReset = ref(false)
+const pendingTransaction = ref(null)
+const paymentTransactions = ref([])
+const isCheckingOrderStatus = ref(false)
+const isResettingDev = ref(false)
 
 // Modal & Alur Pembayaran Multi-Langkah
 const showCheckoutModal = ref(false)
@@ -68,12 +76,40 @@ function loadUserData() {
   }
 }
 
+async function syncPaymentStateFromServer() {
+  if (!currentUser.value?.email) return
+  const statusRes = await fetchPaymentStatusBackend()
+  if (statusRes?.success) {
+    serverAllowDevReset.value = Boolean(statusRes.allowDevReset)
+    pendingTransaction.value = statusRes.latestPendingTransaction || null
+    paymentTransactions.value = Array.isArray(statusRes.transactions) ? statusRes.transactions : []
+    userStats.value = getUserStats(currentUser.value.email)
+  }
+}
+
+function getTxStatusBadge(tx) {
+  if (tx?.fulfilled || tx?.transactionStatus === 'settlement' || tx?.transactionStatus === 'capture') {
+    return { label: 'Lunas', cls: 'bg-emerald-100 text-emerald-800' }
+  }
+  if (tx?.transactionStatus === 'pending') {
+    return { label: 'Pending', cls: 'bg-amber-100 text-amber-800' }
+  }
+  return { label: tx?.transactionStatus || 'Dibatalkan', cls: 'bg-rose-100 text-rose-700' }
+}
+
+const canUseDevPremiumReset = computed(() => {
+  return Boolean(userStats.value?.isPremium && isFrontendDevMode && serverAllowDevReset.value)
+})
+
 onMounted(() => {
   loadUserData()
+  syncPaymentStateFromServer()
+  window.addEventListener('equest-stats-updated', loadUserData)
 })
 
 onUnmounted(() => {
   stopCountdown()
+  window.removeEventListener('equest-stats-updated', loadUserData)
 })
 
 const currentPlanId = computed(() => userStats.value?.premiumPlan || 'free')
@@ -245,6 +281,60 @@ function loadMidtransSnapScript(clientKey, isProduction = false) {
   })
 }
 
+async function verifyOrderWithBackendAndUpdateUi(targetOrderId, triggerSource = 'manual') {
+  if (!targetOrderId || !currentUser.value?.email) return
+  isCheckingOrderStatus.value = true
+  try {
+    const verifyRes = await verifyPaymentStatusBackend(targetOrderId)
+    userStats.value = getUserStats(currentUser.value.email)
+
+    if (verifyRes?.paymentState === 'paid' && verifyRes?.checkoutResult) {
+      pendingTransaction.value = null
+      checkoutResult.value = verifyRes.checkoutResult
+      pageNotice.value = ''
+      checkoutStep.value = 'success'
+      showCheckoutModal.value = true
+      return
+    }
+
+    if (verifyRes?.paymentState === 'pending') {
+      pendingTransaction.value = verifyRes.transaction || {
+        orderId: targetOrderId,
+        itemName: selectedPlan.value?.name || 'Transaksi EQuest',
+        transactionStatus: 'pending',
+      }
+      pageNotice.value =
+        triggerSource === 'snap_close'
+          ? `Jendela pembayaran ditutup sebelum transaksi selesai (${targetOrderId}). Paket belum diaktifkan.`
+          : verifyRes.message ||
+            `Pembayaran (${targetOrderId}) masih berstatus pending di Midtrans Sandbox. Paket belum diaktifkan hingga pembayaran terverifikasi lunas.`
+      return
+    }
+
+    if (verifyRes?.paymentState === 'failed') {
+      pendingTransaction.value = null
+      pageNotice.value =
+        verifyRes.message ||
+        `Pembayaran (${targetOrderId}) gagal, dibatalkan, atau kedaluwarsa. Paket tidak diaktifkan.`
+      return
+    }
+
+    if (verifyRes?.paymentState === 'unverified') {
+      pendingTransaction.value = verifyRes.transaction || {
+        orderId: targetOrderId,
+        itemName: selectedPlan.value?.name || 'Transaksi EQuest',
+        transactionStatus: 'pending',
+      }
+      pageNotice.value =
+        verifyRes.message ||
+        `Menunggu verifikasi notifikasi pembayaran Midtrans Sandbox untuk Order ID ${targetOrderId}.`
+    }
+  } finally {
+    isCheckingOrderStatus.value = false
+    await syncPaymentStateFromServer()
+  }
+}
+
 async function createInvoiceAndProceed() {
   if (!currentUser.value?.email) {
     checkoutError.value = 'Silakan masuk ke akun EQuest terlebih dahulu sebelum membuat tagihan pembayaran.'
@@ -260,89 +350,79 @@ async function createInvoiceAndProceed() {
   copiedVa.value = false
   isCreatingSnap.value = true
 
-  let tokenResponse = null
-  try {
-    const resp = await fetch('http://localhost:3000/api/payment/midtrans-token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        planId: selectedPlan.value.id,
-        planName: selectedPlan.value.name,
-        priceAmount: selectedPlan.value.priceAmount,
-        paymentChannel: selectedPayment.value,
-        customerName: currentUser.value.name || 'Pelajar EQuest',
-        customerEmail: currentUser.value.email,
-      }),
-    })
-    if (resp.ok) {
-      tokenResponse = await resp.json()
-    }
-  } catch (_) {
-    // Backend sedang offline -> lanjutkan menggunakan mode checkout aplikasi lokal
-  }
+  // Harga ditentukan & divalidasi sepenuhnya oleh backend berdasarkan ID paket resmi
+  const tokenResponse = await createMidtransTransactionBackend({
+    itemId: selectedPlan.value.id,
+    itemType: checkoutType.value,
+    paymentChannel: selectedPayment.value,
+  })
 
   isCreatingSnap.value = false
   loadingItemId.value = ''
 
-  if (tokenResponse?.mode === 'midtrans_live_snap' && tokenResponse?.snapToken && tokenResponse?.clientKey) {
+  if (!tokenResponse?.success) {
+    pageNotice.value =
+      tokenResponse?.message || 'Gagal menyiapkan sesi pembayaran. Silakan coba kembali.'
+    return
+  }
+
+  if (tokenResponse.mode === 'midtrans_live_snap' && tokenResponse.snapToken && tokenResponse.clientKey) {
     invoiceId.value = tokenResponse.orderId
     snapMode.value = 'gateway_live'
     snapToken.value = tokenResponse.snapToken
+    pendingTransaction.value = {
+      orderId: tokenResponse.orderId,
+      itemName: tokenResponse.item?.name || selectedPlan.value.name,
+      grossAmount: tokenResponse.grossAmount,
+      transactionStatus: 'pending',
+    }
+
     try {
       const snap = await loadMidtransSnapScript(tokenResponse.clientKey, tokenResponse.isProduction)
       if (snap?.pay) {
         snap.pay(tokenResponse.snapToken, {
-          onSuccess: (result) => {
-            const payload = {
-              invoiceId: result?.order_id || tokenResponse.orderId,
-              payerInfo: currentUser.value.email,
-            }
-            const methodLabel = `Pembayaran Online (${result?.payment_type || 'QRIS / E-Wallet / VA'})`
-            const res =
-              checkoutType.value === 'ticket'
-                ? purchaseTicketPack(
-                    currentUser.value.email,
-                    selectedPlan.value.id,
-                    methodLabel,
-                    payload
-                  )
-                : activatePremiumPlan(
-                    currentUser.value.email,
-                    selectedPlan.value.id,
-                    methodLabel,
-                    payload
-                  )
-            if (res.success) {
-              checkoutResult.value = res
-              userStats.value = getUserStats(currentUser.value.email)
-              window.dispatchEvent(new Event('equest-stats-updated'))
-              checkoutStep.value = 'success'
-              showCheckoutModal.value = true
-            }
+          onSuccess: async (result) => {
+            await verifyOrderWithBackendAndUpdateUi(
+              result?.order_id || tokenResponse.orderId,
+              'snap_success'
+            )
           },
-          onPending: () => {
-            pageNotice.value = 'Pembayaran masih berstatus pending. Selesaikan transaksi sesuai instruksi yang tampil.'
+          onPending: async (result) => {
+            await verifyOrderWithBackendAndUpdateUi(
+              result?.order_id || tokenResponse.orderId,
+              'snap_pending'
+            )
           },
-          onError: () => {
-            pageNotice.value = 'Terjadi kesalahan saat memproses pembayaran. Silakan coba kembali.'
+          onError: async (result) => {
+            await verifyOrderWithBackendAndUpdateUi(
+              result?.order_id || tokenResponse.orderId,
+              'snap_error'
+            )
           },
-          onClose: () => {
-            pageNotice.value = 'Jendela pembayaran ditutup sebelum transaksi selesai.'
+          onClose: async () => {
+            await verifyOrderWithBackendAndUpdateUi(tokenResponse.orderId, 'snap_close')
           },
         })
         return
       }
     } catch (_) {
-      // Fallback ke alur tagihan internal jika script popup gagal dimuat
+      pageNotice.value =
+        'Gagal memuat popup Midtrans Snap. Periksa koneksi internet Anda lalu coba kembali.'
+      return
     }
   }
 
-  snapMode.value = 'local_checkout'
-  invoiceId.value = tokenResponse?.orderId || `INV-EQ-${Math.floor(100000 + Math.random() * 900000)}`
-  snapToken.value = tokenResponse?.snapToken || `INV-TOKEN-${invoiceId.value}`
-  checkoutStep.value = 'payment'
-  showCheckoutModal.value = true
-  startCountdown()
+  if (tokenResponse.mode === 'midtrans_sandbox_simulator' && tokenResponse.orderId) {
+    snapMode.value = 'local_checkout'
+    invoiceId.value = tokenResponse.orderId
+    snapToken.value = tokenResponse.snapToken
+    checkoutStep.value = 'payment'
+    showCheckoutModal.value = true
+    startCountdown()
+    return
+  }
+
+  pageNotice.value = 'Layanan pembayaran sedang tidak tersedia.'
 }
 
 async function copyVaNumber() {
@@ -426,46 +506,43 @@ function handleVerifyPayment() {
   }
 
   isVerifying.value = true
-  setTimeout(() => {
-    const detailsPayload = {
-      invoiceId: invoiceId.value,
-      payerInfo: payerSummary,
-    }
-    const res =
-      checkoutType.value === 'ticket'
-        ? purchaseTicketPack(
-            currentUser.value.email,
-            selectedPlan.value.id,
-            methodDetail,
-            detailsPayload
-          )
-        : activatePremiumPlan(
-            currentUser.value.email,
-            selectedPlan.value.id,
-            methodDetail,
-            detailsPayload
-          )
-
+  completeDevSimulatorPaymentBackend({
+    orderId: invoiceId.value,
+    paymentMethod: methodDetail,
+    payerInfo: payerSummary,
+    simulatedStatus: 'settlement',
+  }).then((res) => {
     isVerifying.value = false
     stopCountdown()
 
-    if (!res.success) {
-      checkoutError.value = res.message || 'Gagal memverifikasi pembayaran.'
+    if (!res?.success || res?.paymentState !== 'paid') {
+      checkoutError.value = res?.message || 'Gagal memverifikasi pembayaran di server.'
       return
     }
 
-    checkoutResult.value = res
+    pendingTransaction.value = null
+    checkoutResult.value = res.checkoutResult
     userStats.value = getUserStats(currentUser.value.email)
-    window.dispatchEvent(new Event('equest-stats-updated'))
+    syncPaymentStateFromServer()
     checkoutStep.value = 'success'
-  }, 1200)
+  })
 }
 
-function handleCancelPremium() {
-  if (!currentUser.value?.email) return
-  cancelPremiumPlan(currentUser.value.email)
-  userStats.value = getUserStats(currentUser.value.email)
-  window.dispatchEvent(new Event('equest-stats-updated'))
+async function handleCancelPremium() {
+  if (!currentUser.value?.email || !canUseDevPremiumReset.value || isResettingDev.value) return
+  isResettingDev.value = true
+  try {
+    const res = await resetPremiumDevBackend()
+    if (!res?.success) {
+      pageNotice.value =
+        res?.message || 'Fitur reset hanya tersedia pada mode development/testing.'
+      return
+    }
+    userStats.value = getUserStats(currentUser.value.email)
+    pageNotice.value = res.message
+  } finally {
+    isResettingDev.value = false
+  }
 }
 
 function goToBlindBox() {
@@ -478,7 +555,7 @@ function goToBlindBox() {
   <div class="min-h-screen bg-[#D8EDFB] text-[#0f2852] font-sans antialiased transition-colors duration-300">
     <Navbar />
 
-    <main class="mx-auto max-w-[1200px] px-6 pb-14 pt-6 space-y-6">
+    <main class="mx-auto max-w-[1200px] px-4 pb-14 pt-6 space-y-6 sm:px-6">
       <!-- Banner Status Langganan & Bonus Tiket Blind Box -->
       <div
         class="flex flex-wrap items-center justify-between gap-4 rounded-2xl border px-5 py-4 shadow-2xs"
@@ -529,12 +606,14 @@ function goToBlindBox() {
             Tiket Blind Box: <span class="font-semibold">{{ userStats?.tickets ?? 0 }} Tiket</span>
           </div>
           <button
-            v-if="userStats?.isPremium"
+            v-if="canUseDevPremiumReset"
             type="button"
+            :disabled="isResettingDev"
             @click="handleCancelPremium"
-            class="rounded-xl border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-50 cursor-pointer"
+            title="Fasilitas khusus pengujian mode development (tidak tampil pada mode produksi)"
+            class="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-1.5 text-xs font-medium text-amber-900 transition hover:bg-amber-100 disabled:opacity-60 cursor-pointer"
           >
-            Batalkan / Reset ke Paket Gratis
+            {{ isResettingDev ? 'Mereset...' : 'Reset ke Paket Gratis (Mode Dev)' }}
           </button>
           <RouterLink
             to="/blind-box"
@@ -572,6 +651,30 @@ function goToBlindBox() {
           class="text-xs text-amber-700 hover:text-amber-950 cursor-pointer"
         >
           ✕
+        </button>
+      </div>
+
+      <!-- Bar Verifikasi Transaksi Pending Midtrans Sandbox -->
+      <div
+        v-if="pendingTransaction?.orderId"
+        class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-purple-200 bg-white/95 px-5 py-3.5 text-xs shadow-2xs"
+      >
+        <div>
+          <p class="font-semibold text-[#0A2540]">
+            Transaksi Menunggu Penyelesaian: {{ pendingTransaction.itemName || 'EQuest' }}
+            <span class="font-mono text-purple-700">({{ pendingTransaction.orderId }})</span>
+          </p>
+          <p class="mt-0.5 text-slate-500">
+            Status saat ini: <span class="font-medium text-amber-700">Pending</span>. Paket/tiket hanya aktif setelah server memverifikasi pembayaran lunas di Midtrans Sandbox.
+          </p>
+        </div>
+        <button
+          type="button"
+          :disabled="isCheckingOrderStatus"
+          @click="verifyOrderWithBackendAndUpdateUi(pendingTransaction.orderId, 'manual_check')"
+          class="rounded-xl bg-purple-600 px-4 py-2 text-xs font-medium text-white shadow-2xs transition hover:bg-purple-700 disabled:opacity-60 cursor-pointer"
+        >
+          {{ isCheckingOrderStatus ? 'Memeriksa Midtrans...' : 'Cek Status Pembayaran' }}
         </button>
       </div>
 
@@ -755,6 +858,62 @@ function goToBlindBox() {
         </div>
       </section>
 
+      <!-- Riwayat Transaksi Pembayaran Permanen (MySQL) -->
+      <section
+        v-if="currentUser && paymentTransactions.length > 0"
+        class="rounded-2xl border border-[#C5E4FA] bg-white p-5 shadow-2xs sm:p-6 space-y-3.5"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+          <div>
+            <h2 class="text-sm font-semibold text-[#0A2540] sm:text-base">
+              Riwayat Transaksi Pembayaran
+            </h2>
+            <p class="text-xs text-slate-500">
+              Catatan transaksi resmi Midtrans Sandbox yang terhubung dengan akunmu.
+            </p>
+          </div>
+          <span class="rounded-full bg-purple-50 px-3 py-1 text-[11px] font-medium text-purple-700 border border-purple-100">
+            {{ paymentTransactions.length }} Transaksi
+          </span>
+        </div>
+
+        <div class="divide-y divide-slate-100">
+          <div
+            v-for="tx in paymentTransactions.slice(0, 8)"
+            :key="tx.orderId"
+            class="flex flex-wrap items-center justify-between gap-3 py-2.5 text-xs"
+          >
+            <div class="min-w-0">
+              <p class="font-semibold text-[#0A2540]">
+                {{ tx.itemName }}
+                <span class="ml-1 font-normal text-slate-500">• Rp {{ Number(tx.grossAmount || 0).toLocaleString('id-ID') }}</span>
+              </p>
+              <p class="mt-0.5 font-mono text-[11px] text-slate-500">
+                {{ tx.orderId }}{{ tx.paymentMethodLabel ? ` • ${tx.paymentMethodLabel}` : '' }}
+              </p>
+            </div>
+
+            <div class="flex items-center gap-2">
+              <span
+                class="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+                :class="getTxStatusBadge(tx).cls"
+              >
+                {{ getTxStatusBadge(tx).label }}
+              </span>
+              <button
+                v-if="!tx.fulfilled && tx.transactionStatus === 'pending'"
+                type="button"
+                :disabled="isCheckingOrderStatus"
+                @click="verifyOrderWithBackendAndUpdateUi(tx.orderId, 'history_check')"
+                class="rounded-lg border border-purple-200 bg-purple-50 px-2.5 py-1 text-[11px] font-medium text-purple-700 hover:bg-purple-100 cursor-pointer"
+              >
+                Cek Status
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- Info Metode Pembayaran yang Tersedia -->
       <section class="rounded-2xl border border-purple-200 bg-white/90 p-5 text-center shadow-2xs">
         <p class="text-xs font-medium text-slate-500">
@@ -775,7 +934,7 @@ function goToBlindBox() {
       @click="closeCheckoutModal"
     >
       <div
-        class="max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-purple-100 bg-white p-6 shadow-2xl space-y-4"
+        class="max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-purple-100 bg-white p-5 shadow-2xl space-y-4 sm:p-6"
         @click.stop
       >
         <!-- Indikator Langkah Pembayaran -->

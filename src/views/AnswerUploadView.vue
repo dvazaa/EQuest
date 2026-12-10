@@ -2,7 +2,9 @@
 import { ref, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import Navbar from '../components/Navbar.vue'
+import MathRichText from '../components/MathRichText.vue'
 import {
+  API_BASE_URL,
   getCurrentUser,
   getUserTasks,
   updateTask,
@@ -143,9 +145,9 @@ async function handleContinue() {
     // Periksa jawaban menggunakan AI di backend (/api/evaluate-answers) agar koreksi lebih cerdas
     try {
       const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), 7000)
+      const timer = setTimeout(() => controller.abort(), 15000)
 
-      const res = await fetch('http://localhost:3000/api/evaluate-answers', {
+      const res = await fetch(`${API_BASE_URL}/api/evaluate-answers`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ questions: updatedQuestions }),
@@ -199,9 +201,9 @@ async function handleContinue() {
   <div class="min-h-screen bg-[#D8EDFB] text-[#0f2852] font-sans antialiased">
     <Navbar />
 
-    <main class="mx-auto max-w-[1280px] px-6 pb-12 pt-6 sm:px-8">
+    <main class="mx-auto max-w-[1280px] px-4 pb-12 pt-6 sm:px-8">
       <!-- Back Arrow + Header -->
-      <section class="mb-6 flex items-start gap-4">
+      <section class="mb-6 flex items-start gap-3 sm:gap-4">
         <button
           type="button"
           @click="router.back()"
@@ -213,7 +215,7 @@ async function handleContinue() {
         </button>
 
         <div>
-          <h1 class="text-2xl font-semibold text-[#0A2540]">
+          <h1 class="text-xl font-semibold text-[#0A2540] sm:text-2xl">
             Upload Jawaban
           </h1>
           <p class="mt-1 text-xs text-slate-600 sm:text-sm">
@@ -223,19 +225,19 @@ async function handleContinue() {
       </section>
 
       <!-- Main Box Card -->
-      <div class="rounded-3xl border border-[#C5E4FA] bg-white p-7 shadow-2xs sm:p-10">
-        <div class="grid items-center gap-10 lg:grid-cols-[360px_1fr]">
+      <div class="rounded-3xl border border-[#C5E4FA] bg-white p-5 shadow-2xs sm:p-10">
+        <div class="grid items-center gap-6 lg:grid-cols-[360px_1fr] lg:gap-10">
           <!-- Robot Mascot -->
           <div class="flex items-center justify-center">
             <img
               src="../assets/images/robot_nunjuk.png"
               alt="Mascot EQuest"
-              class="max-h-[340px] w-auto object-contain"
+              class="max-h-[220px] w-auto object-contain sm:max-h-[340px]"
             />
           </div>
 
           <!-- Kanan: Upload & Bubble Ketik Jawaban Area -->
-          <div class="space-y-6">
+          <div class="min-w-0 space-y-6">
             <div>
               <h2 class="text-lg font-semibold text-[#0A2540] sm:text-xl">
                 Unggah atau Ketik Jawaban Kamu
@@ -250,17 +252,18 @@ async function handleContinue() {
               v-if="taskQuestions.length > 0"
               class="rounded-2xl border border-[#C5E4FA] bg-[#EAF5FD] p-4 space-y-2"
             >
-              <div class="flex items-center justify-between">
+              <div class="flex flex-wrap items-center justify-between gap-2">
                 <p class="text-xs font-semibold uppercase tracking-wider text-[#2D6BE4]">
                   Soal yang Sedang Kamu Kerjakan ({{ taskQuestions.length }} Soal)
                 </p>
-                <span class="text-[11px] font-medium text-slate-500">
+                <span class="max-w-full truncate text-[11px] font-medium text-slate-500">
                   {{ currentTask?.fileName || 'Latihan' }}
                 </span>
               </div>
-              <ul class="max-h-28 overflow-y-auto space-y-1 text-xs font-medium text-[#0A2540] pr-2">
-                <li v-for="(q, idx) in taskQuestions" :key="q.id || idx">
-                  <span class="font-semibold text-[#2D6BE4]">{{ idx + 1 }}.</span> {{ q.question }}
+              <ul class="max-h-36 overflow-y-auto space-y-2 text-xs font-medium text-[#0A2540] pr-2">
+                <li v-for="(q, idx) in taskQuestions" :key="q.id || idx" class="leading-relaxed">
+                  <span class="font-semibold text-[#2D6BE4]">{{ idx + 1 }}.</span>
+                  <MathRichText :content="q.question" inline class="ml-1" />
                 </li>
               </ul>
             </div>
@@ -278,7 +281,7 @@ async function handleContinue() {
             <div
               @dragover.prevent
               @drop="handleDrop"
-              class="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-[#88B8EF] bg-transparent p-7 text-center transition hover:bg-sky-50/50"
+              class="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-[#88B8EF] bg-transparent p-5 text-center transition hover:bg-sky-50/50 sm:p-7"
             >
               <!-- Cloud Upload Icon -->
               <svg
@@ -339,7 +342,7 @@ async function handleContinue() {
                   :key="q.id || idx"
                   class="rounded-xl border border-slate-200 bg-white p-3 space-y-1.5"
                 >
-                  <p class="text-xs font-semibold text-[#0A2540]">
+                  <p class="text-xs font-semibold text-[#0A2540] whitespace-pre-line leading-relaxed">
                     {{ idx + 1 }}. {{ q.question }}
                   </p>
                   <input
@@ -358,7 +361,7 @@ async function handleContinue() {
                   rows="3"
                   :placeholder="
                     taskQuestions.length === 1
-                      ? `Ketik jawabanmu untuk soal: &quot;${taskQuestions[0]?.question}&quot;...`
+                      ? `Ketik jawabanmu untuk soal: &quot;${(taskQuestions[0]?.question || '').replace(/\s+/g, ' ').slice(0, 80)}${(taskQuestions[0]?.question || '').length > 80 ? '...' : ''}&quot;...`
                       : 'Ketik atau tempel jawabanmu di sini (jika lebih dari 1 soal, pisahkan dengan baris baru atau nomor 1. 2. dst)...'
                   "
                   class="w-full rounded-2xl border border-slate-300 bg-white p-4 text-sm text-[#0f2852] shadow-2xs outline-none transition focus:border-[#2D6BE4] placeholder:text-slate-400"

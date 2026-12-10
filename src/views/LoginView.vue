@@ -1,25 +1,34 @@
 <script setup>
-import { ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { ref, onMounted } from 'vue'
+import { useRouter, useRoute } from 'vue-router'
 import GoogleAuthModal from '../components/GoogleAuthModal.vue'
 import ForgotPasswordModal from '../components/ForgotPasswordModal.vue'
 import {
-  getAllUsers,
-  setCurrentUser,
-  initUserStats,
+  loginWithBackend,
   getCleanGoogleClientId,
   startGoogleOAuthSelectAccount,
 } from '../utils/equestState'
 
 const router = useRouter()
+const route = useRoute()
 const email = ref('')
 const password = ref('')
 const errorMessage = ref('')
 const successNotice = ref('')
 
+const isSubmitting = ref(false)
 const isGoogleModalOpen = ref(false)
 const isGoogleLoading = ref(false)
 const isForgotModalOpen = ref(false)
+
+onMounted(() => {
+  if (route.query.reason === 'expired') {
+    errorMessage.value = 'Sesi login kamu telah berakhir. Silakan masuk kembali.'
+  } else if (route.query.reason === 'legacy_session') {
+    successNotice.value =
+      'Sistem keamanan akun diperbarui. Silakan masuk kembali (progres belajarmu tetap tersimpan).'
+  }
+})
 
 function handleDirectGoogleLogin() {
   errorMessage.value = ''
@@ -44,36 +53,27 @@ function handleDirectGoogleLogin() {
   })
 }
 
-function handleLogin() {
+async function handleLogin() {
   errorMessage.value = ''
   successNotice.value = ''
+  isSubmitting.value = true
 
-  const users = getAllUsers()
-  const normalizedEmail = email.value.trim().toLowerCase()
+  try {
+    const res = await loginWithBackend({
+      email: email.value,
+      password: password.value,
+    })
 
-  const user = users.find(
-    (item) =>
-      item.email?.trim().toLowerCase() === normalizedEmail &&
-      item.password === password.value
-  )
+    if (!res.success) {
+      errorMessage.value =
+        res.message || 'Email atau kata sandi salah. Periksa kembali atau daftar akun terlebih dahulu.'
+      return
+    }
 
-  if (!user) {
-    errorMessage.value =
-      'Email atau kata sandi salah. Periksa kembali atau daftar akun terlebih dahulu.'
-    return
+    router.push('/')
+  } finally {
+    isSubmitting.value = false
   }
-
-  const sessionUser = {
-    id: user.id,
-    name: user.name,
-    email: user.email,
-    avatar: user.avatar || '👤',
-    provider: user.provider || 'email',
-  }
-
-  setCurrentUser(sessionUser)
-  initUserStats(sessionUser.email)
-  router.push('/')
 }
 
 function handlePasswordResetSuccess(data) {
@@ -85,7 +85,7 @@ function handlePasswordResetSuccess(data) {
 </script>
 
 <template>
-  <div class="min-h-screen bg-sky-100 px-6 py-8 text-blue-950">
+  <div class="min-h-screen bg-sky-100 px-4 py-6 text-blue-950 font-sans antialiased sm:px-6 sm:py-8">
     <!-- Panah kembali -->
     <RouterLink
       to="/"
@@ -118,7 +118,7 @@ function handlePasswordResetSuccess(data) {
     <main class="mx-auto mt-0 grid max-w-7xl items-start gap-10 lg:grid-cols-2 lg:gap-8">
       <!-- Informasi sebelah kiri -->
       <section class="lg:-mt-2 lg:pr-4">
-        <h1 class="text-4xl font-extrabold leading-tight sm:text-5xl">
+        <h1 class="text-3xl font-bold leading-tight sm:text-5xl">
           Selamat Datang Kembali!
         </h1>
 
@@ -234,9 +234,10 @@ function handlePasswordResetSuccess(data) {
 
             <button
               type="submit"
-              class="mt-8 w-full rounded-xl bg-blue-600 py-3.5 text-sm font-bold text-white shadow-md shadow-blue-500/20 transition hover:bg-blue-700 cursor-pointer"
+              :disabled="isSubmitting"
+              class="mt-8 w-full rounded-xl bg-blue-600 py-3.5 text-sm font-bold text-white shadow-md shadow-blue-500/20 transition hover:bg-blue-700 disabled:opacity-60 cursor-pointer"
             >
-              Masuk
+              {{ isSubmitting ? 'Memproses...' : 'Masuk' }}
             </button>
           </form>
 

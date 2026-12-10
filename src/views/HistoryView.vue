@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import Navbar from '../components/Navbar.vue'
 import { getCurrentUser, getUserStats, getUserHistory } from '../utils/equestState'
@@ -26,6 +26,13 @@ function loadData() {
 
 onMounted(() => {
   loadData()
+  window.addEventListener('equest-tasks-updated', loadData)
+  window.addEventListener('equest-stats-updated', loadData)
+})
+
+onUnmounted(() => {
+  window.removeEventListener('equest-tasks-updated', loadData)
+  window.removeEventListener('equest-stats-updated', loadData)
 })
 
 const filteredGroups = computed(() => {
@@ -56,11 +63,11 @@ function handleViewResult(taskId) {
   <div class="min-h-screen bg-[#D8EDFB] text-[#0f2852] font-sans antialiased">
     <Navbar />
 
-    <main class="mx-auto max-w-[1280px] px-6 pb-12 pt-6 sm:px-8">
+    <main class="mx-auto max-w-[1280px] px-4 pb-12 pt-6 sm:px-8">
       <!-- Header dan Filter -->
       <section class="mb-6 flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 class="text-2xl font-semibold text-[#0A2540]">
+          <h1 class="text-xl font-semibold text-[#0A2540] sm:text-2xl">
             Riwayat Belajar
           </h1>
           <p class="mt-1 text-xs text-slate-600 sm:text-sm">
@@ -68,11 +75,11 @@ function handleViewResult(taskId) {
           </p>
         </div>
 
-        <div class="flex flex-wrap items-center gap-4">
+        <div class="flex w-full flex-col gap-3 sm:w-auto sm:flex-row sm:flex-wrap sm:items-center sm:gap-4">
           <!-- Search input -->
-          <div class="flex items-center gap-2 rounded-2xl border border-[#C5E4FA] bg-white px-4 py-2.5 shadow-2xs w-64 sm:w-80">
+          <div class="flex w-full items-center gap-2 rounded-2xl border border-[#C5E4FA] bg-white px-4 py-2.5 shadow-2xs sm:w-80">
             <svg
-              class="h-5 w-5 text-slate-400"
+              class="h-5 w-5 shrink-0 text-slate-400"
               fill="none"
               viewBox="0 0 24 24"
               stroke="currentColor"
@@ -88,10 +95,10 @@ function handleViewResult(taskId) {
           </div>
 
           <!-- Periode Dropdown -->
-          <div class="relative">
+          <div class="relative w-full sm:w-auto">
             <select
               v-model="selectedPeriod"
-              class="appearance-none rounded-2xl border border-[#C5E4FA] bg-white px-5 py-2.5 pr-10 text-xs font-medium text-[#0f2852] shadow-2xs outline-none cursor-pointer sm:text-sm"
+              class="w-full appearance-none rounded-2xl border border-[#C5E4FA] bg-white px-5 py-2.5 pr-10 text-xs font-medium text-[#0f2852] shadow-2xs outline-none cursor-pointer sm:w-auto sm:text-sm"
             >
               <option v-for="p in periods" :key="p" :value="p">
                 {{ p }}
@@ -105,9 +112,9 @@ function handleViewResult(taskId) {
       </section>
 
       <!-- 4 Top Cards -->
-      <section class="grid grid-cols-2 gap-4 sm:gap-5 lg:grid-cols-4">
+      <section class="grid grid-cols-2 gap-3 sm:gap-5 lg:grid-cols-4">
         <!-- 1. Aktivitas bulan ini -->
-        <div class="rounded-2xl border border-[#C5E4FA] bg-white p-5 shadow-2xs">
+        <div class="rounded-2xl border border-[#C5E4FA] bg-white p-4 shadow-2xs sm:p-5">
           <p class="text-xs font-medium text-slate-500 sm:text-sm">
             Aktivitas bulan ini
           </p>

@@ -2,7 +2,6 @@
 import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import {
-  loginWithGoogle,
   readStorage,
   getCleanGoogleClientId,
   startGoogleOAuthSelectAccount,
@@ -22,56 +21,21 @@ const props = defineProps({
 const emit = defineEmits(['close', 'success'])
 const router = useRouter()
 
-const googleEmail = ref('')
-const googleName = ref('')
 const errorMessage = ref('')
-const isLoading = ref(false)
 const isOAuthLoading = ref(false)
 const savedGoogleAccounts = ref([])
 
 const googleClientId = computed(() => getCleanGoogleClientId())
 
 onMounted(() => {
-  // Ambil akun google asli yang pernah login di perangkat ini
   savedGoogleAccounts.value = readStorage('equestGoogleAccounts', [])
 })
-
-function isValidGoogleOrStudentEmail(email) {
-  const parts = String(email || '').trim().toLowerCase().split('@')
-  if (parts.length !== 2 || !parts[0] || !parts[1]) return false
-  const domain = parts[1]
-  return (
-    domain === 'gmail.com' ||
-    domain === 'googlemail.com' ||
-    domain === 'student.itk.ac.id' ||
-    domain.endsWith('.ac.id') ||
-    domain.endsWith('.sch.id')
-  )
-}
-
-function persistAndSignInGoogleAccount(accountData) {
-  const email = accountData.email.trim().toLowerCase()
-  const existing = readStorage('equestGoogleAccounts', [])
-  const foundIdx = existing.findIndex((a) => a.email.toLowerCase() === email)
-  if (foundIdx === -1) {
-    existing.unshift(accountData)
-    localStorage.setItem('equestGoogleAccounts', JSON.stringify(existing.slice(0, 3)))
-  } else {
-    existing[foundIdx] = accountData
-    localStorage.setItem('equestGoogleAccounts', JSON.stringify(existing))
-  }
-
-  loginWithGoogle(accountData)
-  emit('success')
-  emit('close')
-  router.push('/')
-}
 
 function triggerRealGooglePopup() {
   errorMessage.value = ''
   if (!googleClientId.value) {
     errorMessage.value =
-      'VITE_GOOGLE_CLIENT_ID belum diatur di file .env sehingga pemilih akun Google perangkat belum aktif.'
+      'VITE_GOOGLE_CLIENT_ID belum diatur di file .env sehingga autentikasi Google resmi belum aktif.'
     return
   }
 
@@ -92,36 +56,6 @@ function triggerRealGooglePopup() {
     },
   })
 }
-
-function handleGoogleLogin(emailToUse, nameToUse) {
-  errorMessage.value = ''
-  const email = (emailToUse || googleEmail.value).trim().toLowerCase()
-  const name = (nameToUse || googleName.value).trim()
-
-  if (!email) {
-    errorMessage.value = 'Silakan masukkan alamat email Google kamu.'
-    return
-  }
-
-  if (!isValidGoogleOrStudentEmail(email)) {
-    errorMessage.value =
-      'Gunakan alamat email Google asli (@gmail.com / @googlemail.com) atau email sekolah/kampus (.ac.id / .sch.id).'
-    return
-  }
-
-  isLoading.value = true
-
-  setTimeout(() => {
-    const accountData = {
-      email,
-      name: name || email.split('@')[0],
-      avatar: '🌐',
-    }
-
-    isLoading.value = false
-    persistAndSignInGoogleAccount(accountData)
-  }, 400)
-}
 </script>
 
 <template>
@@ -130,7 +64,7 @@ function handleGoogleLogin(emailToUse, nameToUse) {
     class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs transition-opacity"
   >
     <div
-      class="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl transition-all sm:p-8"
+      class="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-3xl bg-white p-5 font-sans shadow-2xl transition-all sm:p-8"
       @click.stop
     >
       <!-- Header with Google Logo -->
@@ -190,8 +124,8 @@ function handleGoogleLogin(emailToUse, nameToUse) {
           Untuk menampilkan popup pilih akun Google langsung dari perangkat, atur <code class="font-mono text-slate-800">VITE_GOOGLE_CLIENT_ID</code> pada file <code class="font-mono text-slate-800">.env</code>.
         </p>
 
-        <!-- Akun yang pernah digunakan sebelumnya (jika ada) -->
-        <div v-if="savedGoogleAccounts.length > 0" class="space-y-2">
+        <!-- Akun yang pernah digunakan sebelumnya (memverifikasi ulang melalui Google OAuth) -->
+        <div v-if="savedGoogleAccounts.length > 0 && googleClientId" class="space-y-2">
           <p class="text-[11px] font-bold uppercase tracking-wider text-gray-400">
             Akun Google yang Pernah Masuk:
           </p>
@@ -199,8 +133,9 @@ function handleGoogleLogin(emailToUse, nameToUse) {
             v-for="acc in savedGoogleAccounts"
             :key="acc.email"
             type="button"
-            @click="handleGoogleLogin(acc.email, acc.name)"
-            class="flex w-full items-center justify-between rounded-2xl border border-gray-200 p-3 text-left transition hover:border-blue-400 hover:bg-blue-50/50 cursor-pointer"
+            :disabled="isOAuthLoading"
+            @click="triggerRealGooglePopup"
+            class="flex w-full items-center justify-between rounded-2xl border border-gray-200 p-3 text-left transition hover:border-blue-400 hover:bg-blue-50/50 disabled:opacity-50 cursor-pointer"
           >
             <div class="flex items-center gap-3">
               <span class="flex h-9 w-9 items-center justify-center rounded-full bg-blue-100 text-sm font-bold text-blue-700">
@@ -211,50 +146,13 @@ function handleGoogleLogin(emailToUse, nameToUse) {
                 <p class="text-[11px] text-gray-500">{{ acc.email }}</p>
               </div>
             </div>
-            <span class="text-xs font-bold text-blue-600">Pilih →</span>
+            <span class="text-xs font-bold text-blue-600">Verifikasi →</span>
           </button>
         </div>
 
-        <!-- Form Masuk dengan Akun Google Asli -->
-        <div class="space-y-3 pt-2">
-          <div>
-            <label class="block text-xs font-bold text-gray-700">
-              Email Google (Gmail) Kamu:
-            </label>
-            <input
-              v-model="googleEmail"
-              type="email"
-              placeholder="contoh: diva@gmail.com"
-              class="mt-1 w-full rounded-xl border border-gray-300 px-3.5 py-2.5 text-xs text-gray-900 outline-none transition focus:border-blue-500"
-            />
-          </div>
-
-          <div>
-            <label class="block text-xs font-bold text-gray-700">
-              Nama Lengkap:
-            </label>
-            <input
-              v-model="googleName"
-              type="text"
-              placeholder="contoh: Diva Novaliza"
-              class="mt-1 w-full rounded-xl border border-gray-300 px-3.5 py-2.5 text-xs text-gray-900 outline-none transition focus:border-blue-500"
-            />
-          </div>
-
-          <p v-if="errorMessage" class="text-xs font-bold text-red-500">
-            ⚠️ {{ errorMessage }}
-          </p>
-
-          <button
-            type="button"
-            @click="handleGoogleLogin()"
-            :disabled="isLoading || !googleEmail.trim()"
-            class="mt-3 flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 py-3 text-xs font-bold text-white shadow-md transition hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
-          >
-            <span v-if="isLoading">Menghubungkan...</span>
-            <span v-else>Lanjutkan dengan Akun Google</span>
-          </button>
-        </div>
+        <p v-if="errorMessage" class="text-xs font-bold text-red-500">
+          ⚠️ {{ errorMessage }}
+        </p>
       </div>
     </div>
   </div>

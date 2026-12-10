@@ -2,7 +2,9 @@
 import { ref, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import Navbar from '../components/Navbar.vue'
+import MathRichText from '../components/MathRichText.vue'
 import {
+  API_BASE_URL,
   getCurrentUser,
   getUserTasks,
   DEFAULT_DATABASE_QUESTIONS,
@@ -88,7 +90,7 @@ async function handleAskAi() {
   isAskingAi.value = true
 
   try {
-    const res = await fetch('http://localhost:3000/api/ask-question-ai', {
+    const res = await fetch(`${API_BASE_URL}/api/ask-question-ai`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -121,10 +123,10 @@ async function handleAskAi() {
   <div class="min-h-screen bg-[#D8EDFB] text-[#0f2852] font-sans antialiased">
     <Navbar />
 
-    <main class="mx-auto max-w-[1280px] px-6 pb-12 pt-6 sm:px-8">
+    <main class="mx-auto max-w-[1280px] px-4 pb-12 pt-6 sm:px-8">
       <!-- Header -->
       <section class="mb-6">
-        <h1 class="text-2xl font-semibold text-[#0A2540]">
+        <h1 class="text-xl font-semibold text-[#0A2540] sm:text-2xl">
           Penjelasan Soal
         </h1>
         <p class="mt-1 text-xs text-slate-600 sm:text-sm">
@@ -133,7 +135,7 @@ async function handleAskAi() {
       </section>
 
       <!-- Layout 3 Kolom: Robot | Main Card | Sidebar Info -->
-      <div class="grid items-start gap-7 lg:grid-cols-[260px_1fr_300px]">
+      <div class="grid items-start gap-6 lg:grid-cols-[260px_1fr_300px] lg:gap-7">
         <!-- 1. Robot Mascot (Kiri) -->
         <div class="hidden lg:flex items-center justify-center pt-8">
           <img
@@ -144,21 +146,25 @@ async function handleAskAi() {
         </div>
 
         <!-- 2. Kartu Utama Penjelasan Soal (Tengah) -->
-        <div class="rounded-3xl border border-[#C5E4FA] bg-white p-6 shadow-2xs space-y-6 sm:p-7">
+        <div class="min-w-0 rounded-3xl border border-[#C5E4FA] bg-white p-5 shadow-2xs space-y-6 sm:p-7">
           <!-- Soal & Jawaban Singkat -->
           <div>
             <div class="flex items-start gap-3">
               <span class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#EAF5FD] text-xs font-semibold text-[#2D6BE4]">
                 {{ currentIndex + 1 }}
               </span>
-              <h2 class="text-base font-semibold text-[#0A2540]">
-                {{ currentQuestion.question }}
-              </h2>
+              <div class="min-w-0 flex-1 text-base font-semibold text-[#0A2540] leading-relaxed">
+                <MathRichText :content="currentQuestion.question" />
+              </div>
             </div>
 
-            <div class="mt-3 ml-10 inline-flex items-center gap-2 rounded-xl bg-[#E1F7E9] px-3.5 py-1.5 text-xs font-medium text-[#16A34A]">
+            <div class="mt-3 ml-0 inline-flex flex-wrap items-center gap-2 rounded-xl bg-[#E1F7E9] px-3.5 py-1.5 text-xs font-medium text-[#16A34A] sm:ml-10">
               <span>Jawaban</span>
-              <span class="font-semibold text-[#0F6F32]">{{ currentQuestion.correctAnswer }}</span>
+              <MathRichText
+                :content="currentQuestion.correctAnswer"
+                inline
+                class="font-semibold text-[#0F6F32] break-words"
+              />
             </div>
           </div>
 
@@ -168,13 +174,13 @@ async function handleAskAi() {
               <span class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#2D6BE4] text-xs font-semibold text-white">
                 AI
               </span>
-              <div>
+              <div class="min-w-0 flex-1">
                 <h3 class="text-sm font-semibold text-[#0A2540]">
                   Kenapa jawabannya begitu?
                 </h3>
-                <p class="mt-1.5 text-xs sm:text-sm leading-relaxed text-slate-700">
-                  {{ currentQuestion.explanation }}
-                </p>
+                <div class="mt-2 text-xs sm:text-sm leading-relaxed text-slate-700">
+                  <MathRichText :content="currentQuestion.explanation" />
+                </div>
               </div>
             </div>
           </div>
@@ -193,13 +199,13 @@ async function handleAskAi() {
             </div>
             <div
               v-else
-              class="rounded-2xl border border-[#C5E4FA] bg-[#F8FBFF] p-5 text-sm font-medium text-[#0A2540]"
+              class="rounded-2xl border border-[#C5E4FA] bg-[#F8FBFF] p-5 text-xs sm:text-sm font-medium text-[#0A2540]"
             >
-              <p class="whitespace-pre-wrap leading-relaxed">{{ currentQuestion.exampleCode }}</p>
+              <MathRichText :content="currentQuestion.exampleCode" />
             </div>
 
             <p class="text-xs text-slate-500">
-              {{ currentQuestion.exampleCaption }}
+              <MathRichText :content="currentQuestion.exampleCaption" inline />
             </p>
           </div>
 
@@ -213,37 +219,38 @@ async function handleAskAi() {
               <p class="font-semibold text-[#2D6BE4]">
                 💬 Pertanyaanmu: {{ chat.user }}
               </p>
-              <p class="leading-relaxed text-slate-700 whitespace-pre-wrap">
-                🤖 <strong>AI EQuest:</strong> {{ chat.ai }}
-              </p>
+              <div class="leading-relaxed text-slate-700 space-y-1">
+                <p class="font-semibold text-[#0A2540]">🤖 AI EQuest:</p>
+                <MathRichText :content="chat.ai" />
+              </div>
             </div>
           </div>
 
           <!-- Input "Masih bingung? Tanya AI tentang soal ini..." -->
-          <div class="flex items-center gap-2 pt-2">
+          <div class="flex flex-wrap items-center gap-2 pt-2">
             <input
               v-model="userPrompt"
               type="text"
               placeholder="Masih bingung? Tanya AI tentang soal ini..."
               @keyup.enter="handleAskAi"
-              class="flex-1 rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-[#0A2540] outline-none transition focus:border-[#2D6BE4] placeholder:text-slate-400"
+              class="min-w-0 flex-1 rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-[#0A2540] outline-none transition focus:border-[#2D6BE4] placeholder:text-slate-400"
             />
             <button
               type="button"
               @click="handleAskAi"
               :disabled="isAskingAi || !userPrompt.trim()"
-              class="rounded-xl bg-[#2D6BE4] px-6 py-2.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+              class="shrink-0 rounded-xl bg-[#2D6BE4] px-5 py-2.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:opacity-50 sm:px-6 cursor-pointer"
             >
               {{ isAskingAi ? '...' : 'Tanya' }}
             </button>
           </div>
 
           <!-- Tombol Navigasi Bawah -->
-          <div class="flex items-center justify-between pt-4 border-t border-slate-100">
+          <div class="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-100">
             <button
               type="button"
               @click="goBackToAnswer"
-              class="rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 cursor-pointer"
+              class="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 sm:px-5 cursor-pointer"
             >
               Kembali ke Daftar
             </button>
@@ -251,7 +258,7 @@ async function handleAskAi() {
             <button
               type="button"
               @click="goToNextQuestion"
-              class="rounded-xl bg-[#2D6BE4] px-6 py-2.5 text-xs font-medium text-white transition hover:bg-blue-700 cursor-pointer"
+              class="rounded-xl bg-[#2D6BE4] px-5 py-2.5 text-xs font-medium text-white transition hover:bg-blue-700 sm:px-6 cursor-pointer"
             >
               {{ currentIndex < questions.length - 1 ? `Soal ${currentIndex + 2} →` : 'Selesai Pembahasan ✓' }}
             </button>
@@ -273,10 +280,10 @@ async function handleAskAi() {
                 class="pt-2.5 first:pt-0"
               >
                 <p class="font-semibold text-[#0A2540]">
-                  {{ term.name }}
+                  <MathRichText :content="term.name" inline />
                 </p>
                 <p class="mt-0.5 text-slate-500 leading-relaxed">
-                  {{ term.desc }}
+                  <MathRichText :content="term.desc" inline />
                 </p>
               </div>
             </div>
@@ -287,9 +294,9 @@ async function handleAskAi() {
             <h3 class="text-sm font-semibold text-[#0A2540]">
               Cara Mudah Mengingat
             </h3>
-            <p class="text-xs leading-relaxed text-slate-600">
-              {{ currentQuestion.memoryTip }}
-            </p>
+            <div class="text-xs leading-relaxed text-slate-600">
+              <MathRichText :content="currentQuestion.memoryTip" />
+            </div>
           </div>
         </div>
       </div>

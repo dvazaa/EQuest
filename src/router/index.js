@@ -68,6 +68,16 @@ const routes = [
     component: () => import('../views/PremiumView.vue'),
   },
   {
+    path: '/profile',
+    name: 'OwnProfile',
+    component: () => import('../views/ProfileView.vue'),
+  },
+  {
+    path: '/profile/:id',
+    name: 'PublicProfile',
+    component: () => import('../views/ProfileView.vue'),
+  },
+  {
     path: '/history',
     redirect: '/riwayat',
   },
@@ -76,25 +86,43 @@ const routes = [
 const router = createRouter({
   history: createWebHistory(),
   routes,
+  scrollBehavior(to, from, savedPosition) {
+    if (to.hash) {
+      return { el: to.hash, behavior: 'smooth' }
+    }
+    if (savedPosition) {
+      return savedPosition
+    }
+    return { top: 0 }
+  },
 })
 
+export const PROTECTED_ROUTES = [
+  '/upload',
+  '/tasks',
+  '/answer-upload',
+  '/answer',
+  '/explanation',
+  '/task-choice',
+  '/blind-box',
+  '/progress',
+  '/riwayat',
+  '/profile',
+]
+
 router.beforeEach((to) => {
-  const isLoggedIn = localStorage.getItem('equestUser')
+  const hasUser = Boolean(localStorage.getItem('equestUser'))
+  const hasToken = Boolean(localStorage.getItem('equestToken'))
+  const isLoggedIn = hasUser && hasToken
+  const hadLegacyUserOnly = hasUser && !hasToken
 
-  const protectedPages = [
-    '/upload',
-    '/tasks',
-    '/answer-upload',
-    '/answer',
-    '/explanation',
-    '/task-choice',
-    '/blind-box',
-    '/progress',
-    '/riwayat',
-  ]
+  if (hadLegacyUserOnly) {
+    // Hapus hanya penanda sesi lama tanpa menyentuh progres akun
+    localStorage.removeItem('equestUser')
+  }
 
-  if (protectedPages.includes(to.path) && !isLoggedIn) {
-    return '/login'
+  if (PROTECTED_ROUTES.includes(to.path) && !isLoggedIn) {
+    return hadLegacyUserOnly ? '/login?reason=legacy_session' : '/login'
   }
 
   if ((to.path === '/login' || to.path === '/register') && isLoggedIn) {

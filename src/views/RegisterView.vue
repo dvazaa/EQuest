@@ -3,9 +3,7 @@ import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import GoogleAuthModal from '../components/GoogleAuthModal.vue'
 import {
-  getAllUsers,
-  saveUser,
-  initUserStats,
+  registerWithBackend,
   getCleanGoogleClientId,
   startGoogleOAuthSelectAccount,
 } from '../utils/equestState'
@@ -19,6 +17,7 @@ const confirmPassword = ref('')
 const agreeTerms = ref(false)
 const errorMessage = ref('')
 const successMessage = ref('')
+const isSubmitting = ref(false)
 const isGoogleModalOpen = ref(false)
 const isGoogleLoading = ref(false)
 
@@ -45,7 +44,7 @@ function handleDirectGoogleRegister() {
   })
 }
 
-function handleRegister() {
+async function handleRegister() {
   errorMessage.value = ''
   successMessage.value = ''
 
@@ -64,40 +63,32 @@ function handleRegister() {
     return
   }
 
-  const normalizedEmail = email.value.trim().toLowerCase()
-  const users = getAllUsers()
+  isSubmitting.value = true
+  try {
+    const res = await registerWithBackend({
+      name: name.value,
+      email: email.value,
+      password: password.value,
+      avatar: '🎓',
+    })
 
-  const emailExists = users.some(
-    (user) => user.email?.trim().toLowerCase() === normalizedEmail
-  )
+    if (!res.success) {
+      errorMessage.value = res.message || 'Registrasi gagal. Periksa kembali datamu.'
+      return
+    }
 
-  if (emailExists) {
-    errorMessage.value = 'Email sudah terdaftar. Silakan masuk.'
-    return
+    successMessage.value = 'Registrasi berhasil! Mengarahkan ke halaman Login...'
+    setTimeout(() => {
+      router.push('/login')
+    }, 900)
+  } finally {
+    isSubmitting.value = false
   }
-
-  const newUser = {
-    id: Date.now(),
-    name: name.value.trim(),
-    email: normalizedEmail,
-    password: password.value,
-    avatar: '🎓',
-    provider: 'email',
-  }
-
-  saveUser(newUser)
-  initUserStats(normalizedEmail)
-
-  successMessage.value = 'Registrasi berhasil! Mengarahkan ke halaman Login...'
-
-  setTimeout(() => {
-    router.push('/login')
-  }, 1000)
 }
 </script>
 
 <template>
-  <div class="min-h-screen bg-sky-100 px-6 py-8 text-blue-950 sm:px-10">
+  <div class="min-h-screen bg-sky-100 px-4 py-6 text-blue-950 font-sans antialiased sm:px-10 sm:py-8">
     <!-- Panah kembali -->
     <RouterLink
       to="/"
@@ -130,7 +121,7 @@ function handleRegister() {
     <main class="mx-auto mt-0 grid max-w-7xl items-start gap-10 lg:grid-cols-2 lg:gap-8">
       <!-- Informasi sebelah kiri -->
       <section class="lg:-mt-2 lg:pr-10">
-        <h1 class="text-4xl font-extrabold leading-tight sm:text-5xl">
+        <h1 class="text-3xl font-bold leading-tight sm:text-5xl">
           Belajar Jadi Lebih Seru dengan EQuest!
         </h1>
 
@@ -272,9 +263,10 @@ function handleRegister() {
 
             <button
               type="submit"
-              class="mt-6 w-full rounded-xl bg-blue-600 py-3.5 text-sm font-bold text-white shadow-md shadow-blue-500/20 transition hover:bg-blue-700 cursor-pointer"
+              :disabled="isSubmitting"
+              class="mt-6 w-full rounded-xl bg-blue-600 py-3.5 text-sm font-bold text-white shadow-md shadow-blue-500/20 transition hover:bg-blue-700 disabled:opacity-60 cursor-pointer"
             >
-              Daftar Sekarang
+              {{ isSubmitting ? 'Mendaftarkan Akun...' : 'Daftar Sekarang' }}
             </button>
           </form>
 

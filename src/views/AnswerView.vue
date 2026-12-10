@@ -2,6 +2,7 @@
 import { ref, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import Navbar from '../components/Navbar.vue'
+import MathRichText from '../components/MathRichText.vue'
 import {
   getCurrentUser,
   getUserTasks,
@@ -206,10 +207,10 @@ function handleClaimReward() {
     <!-- ========================================== -->
     <!-- KONDISI 1: SKOR AKHIR (Desktop - 14)       -->
     <!-- ========================================== -->
-    <main v-if="viewMode === 'score'" class="mx-auto max-w-[1280px] px-6 pb-12 pt-6 sm:px-8">
+    <main v-if="viewMode === 'score'" class="mx-auto max-w-[1280px] px-4 pb-12 pt-6 sm:px-8">
       <!-- Header Skor Akhir -->
       <section class="mb-6">
-        <h1 class="text-2xl font-semibold text-[#0A2540]">
+        <h1 class="text-xl font-semibold text-[#0A2540] sm:text-2xl">
           Skor Akhir
         </h1>
         <p class="mt-1 text-xs text-slate-600 sm:text-sm">
@@ -218,18 +219,18 @@ function handleClaimReward() {
       </section>
 
       <!-- Layout Skor Akhir: Robot | Donut Card | Rincian Perhitungan -->
-      <div class="grid items-center gap-8 lg:grid-cols-[280px_320px_1fr]">
+      <div class="grid items-center gap-6 lg:grid-cols-[280px_320px_1fr] lg:gap-8">
         <!-- Robot Mascot -->
         <div class="flex items-center justify-center">
           <img
             src="../assets/images/robot_nunjuk.png"
             alt="Mascot EQuest"
-            class="max-h-[320px] w-auto object-contain"
+            class="max-h-[220px] w-auto object-contain sm:max-h-[320px]"
           />
         </div>
 
         <!-- Donut Card (Tengah) -->
-        <div class="flex flex-col items-center justify-between rounded-3xl border border-[#C5E4FA] bg-white p-6 text-center shadow-2xs min-h-[410px]">
+        <div class="flex flex-col items-center justify-between rounded-3xl border border-[#C5E4FA] bg-white p-5 text-center shadow-2xs sm:min-h-[410px] sm:p-6">
           <!-- Donut Progress -->
           <div class="relative flex h-40 w-40 items-center justify-center pt-2">
             <svg class="h-40 w-40 -rotate-90 transform" viewBox="0 0 120 120">
@@ -246,6 +247,7 @@ function handleClaimReward() {
                 cy="60"
                 r="48"
                 stroke="#2D6BE4"
+                style="stroke: var(--eq-primary, #2D6BE4);"
                 stroke-width="12"
                 fill="transparent"
                 stroke-dasharray="301.59"
@@ -297,30 +299,30 @@ function handleClaimReward() {
           <div class="text-xs">
             <div class="flex items-center justify-between border-b border-slate-100 pb-2 font-medium text-slate-400">
               <span>Kategori</span>
-              <div class="flex gap-8">
+              <div class="flex gap-6 sm:gap-8">
                 <span>Hitungan</span>
                 <span>Poin</span>
               </div>
             </div>
 
             <div class="divide-y divide-slate-100 font-medium text-slate-700">
-              <div class="flex items-center justify-between py-2.5">
+              <div class="flex items-center justify-between gap-3 py-2.5">
                 <div>
                   <p class="font-semibold text-[#0A2540]">Jawaban benar</p>
                   <p class="text-[10px] text-slate-400">10 XP per soal</p>
                 </div>
-                <div class="flex gap-10">
+                <div class="flex shrink-0 gap-6 sm:gap-10">
                   <span>{{ correctCount }} &times; 10</span>
                   <span class="font-semibold text-[#16A34A]">+{{ correctCount * 10 }} XP</span>
                 </div>
               </div>
 
-              <div class="flex items-center justify-between py-2.5">
+              <div class="flex items-center justify-between gap-3 py-2.5">
                 <div>
                   <p class="font-semibold text-[#0A2540]">Perlu dipelajari ulang</p>
                   <p class="text-[10px] text-slate-400">Tanpa XP</p>
                 </div>
-                <div class="flex gap-10">
+                <div class="flex shrink-0 gap-6 sm:gap-10">
                   <span>{{ wrongCount }} &times; 0</span>
                   <span class="font-semibold text-slate-500">0 XP</span>
                 </div>
@@ -342,7 +344,7 @@ function handleClaimReward() {
           <!-- Poin per soal indicators -->
           <div>
             <p class="text-xs font-semibold text-[#0A2540] mb-2">Poin per soal</p>
-            <div class="grid grid-cols-10 gap-1.5 text-center text-xs">
+            <div class="grid grid-cols-5 gap-1.5 text-center text-xs sm:grid-cols-10">
               <div
                 v-for="q in questions"
                 :key="q.id"
@@ -481,9 +483,10 @@ function handleClaimReward() {
                   {{ item.isCorrect ? '✓' : '✕' }}
                 </span>
                 <div>
-                  <h3 class="text-sm font-semibold text-[#0A2540]">
-                    {{ item.id }}. {{ item.question }}
-                  </h3>
+                  <div class="text-sm font-semibold text-[#0A2540] leading-relaxed">
+                    <span>{{ item.id }}. </span>
+                    <MathRichText :content="item.question" inline />
+                  </div>
 
                   <!-- Jawaban Pill Siswa -->
                   <div class="mt-2.5">
@@ -496,14 +499,17 @@ function handleClaimReward() {
                       "
                     >
                       <span class="font-semibold">Jawabanmu</span>
-                      <span class="font-medium">{{ item.userAnswer }}</span>
+                      <MathRichText :content="item.userAnswer" inline class="font-medium" />
                     </span>
                   </div>
 
                   <!-- Hint & Retry Input jika salah -->
                   <div v-if="!item.isCorrect" class="mt-2 space-y-2">
                     <p class="text-xs font-medium text-[#DC2626]">
-                      {{ item.hint || 'Belum tepat. Mau coba perbaiki dulu?' }}
+                      <MathRichText
+                        :content="item.hint || 'Belum tepat. Mau coba perbaiki dulu?'"
+                        inline
+                      />
                     </p>
 
                     <div v-if="isEditing" class="flex items-center gap-2 pt-1">
@@ -627,13 +633,17 @@ function handleClaimReward() {
               </span>
 
               <div>
-                <h3 class="text-sm font-semibold text-[#0A2540]">
-                  {{ item.question }}
-                </h3>
+                <div class="text-sm font-semibold text-[#0A2540] leading-relaxed">
+                  <MathRichText :content="item.question" />
+                </div>
 
-                <div class="mt-1.5 inline-flex items-center gap-2 rounded-xl bg-[#E1F7E9] px-3 py-1 text-xs font-medium text-[#16A34A]">
+                <div class="mt-1.5 inline-flex flex-wrap items-center gap-2 rounded-xl bg-[#E1F7E9] px-3 py-1 text-xs font-medium text-[#16A34A]">
                   <span>Jawaban</span>
-                  <span class="font-semibold text-[#0F6F32]">{{ item.correctAnswer }}</span>
+                  <MathRichText
+                    :content="item.correctAnswer"
+                    inline
+                    class="font-semibold text-[#0F6F32]"
+                  />
                 </div>
               </div>
             </div>

@@ -1,12 +1,13 @@
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import Navbar from '../components/Navbar.vue'
+import LeaderboardSection from '../components/LeaderboardSection.vue'
 import {
   getCurrentUser,
   getUserStats,
   getUserTasks,
+  hydrateAccountFromServer,
   checkAndUpdateDailyStreak,
-  simulateNextDayStreak,
   getLeaderboard,
   getRankTier,
 } from '../utils/equestState'
@@ -18,10 +19,14 @@ const streakReminder = ref(null)
 const showStreakBanner = ref(true)
 const leaderboard = ref([])
 
+function refreshLeaderboard() {
+  leaderboard.value = getLeaderboard(currentUser.value?.email || '')
+}
+
 function loadData() {
   currentUser.value = getCurrentUser()
   if (currentUser.value?.email) {
-    streakReminder.value = checkAndUpdateDailyStreak(currentUser.value.email)
+    streakReminder.value = checkAndUpdateDailyStreak(currentUser.value.email, { skipServerSync: true })
     userStats.value = getUserStats(currentUser.value.email)
     tasks.value = getUserTasks(currentUser.value.email)
     leaderboard.value = getLeaderboard(currentUser.value.email)
@@ -34,18 +39,32 @@ function loadData() {
   window.dispatchEvent(new Event('equest-stats-updated'))
 }
 
-onMounted(() => {
+function syncStatsFromStore() {
+  currentUser.value = getCurrentUser()
+  if (currentUser.value?.email) {
+    streakReminder.value = checkAndUpdateDailyStreak(currentUser.value.email, { skipServerSync: true })
+    userStats.value = getUserStats(currentUser.value.email)
+    tasks.value = getUserTasks(currentUser.value.email)
+    leaderboard.value = getLeaderboard(currentUser.value.email)
+  }
+}
+
+onMounted(async () => {
   loadData()
+  window.addEventListener('equest-leaderboard-updated', refreshLeaderboard)
+  window.addEventListener('equest-stats-updated', syncStatsFromStore)
+  window.addEventListener('equest-tasks-updated', syncStatsFromStore)
+  if (currentUser.value?.email) {
+    await hydrateAccountFromServer(currentUser.value.email)
+    syncStatsFromStore()
+  }
 })
 
-function handleSimulateNextDay() {
-  if (!currentUser.value?.email) return
-  streakReminder.value = simulateNextDayStreak(currentUser.value.email)
-  userStats.value = getUserStats(currentUser.value.email)
-  leaderboard.value = getLeaderboard(currentUser.value.email)
-  showStreakBanner.value = true
-  window.dispatchEvent(new Event('equest-stats-updated'))
-}
+onUnmounted(() => {
+  window.removeEventListener('equest-leaderboard-updated', refreshLeaderboard)
+  window.removeEventListener('equest-stats-updated', syncStatsFromStore)
+  window.removeEventListener('equest-tasks-updated', syncStatsFromStore)
+})
 
 const currentTask = computed(() => {
   if (!tasks.value.length) return null
@@ -74,7 +93,7 @@ function scrollToLeaderboard() {
     <!-- Sticky Navbar EQuest -->
     <Navbar />
 
-    <main class="mx-auto max-w-[1280px] px-6 pb-14 pt-6 space-y-6">
+    <main class="mx-auto max-w-[1280px] px-4 pb-14 pt-6 space-y-6 sm:px-6">
       <!-- Notifikasi Streak Harian (Tema Biru & Bisa Di-Close) -->
       <section
         v-if="currentUser && streakReminder && showStreakBanner"
@@ -105,14 +124,6 @@ function scrollToLeaderboard() {
         <div class="flex items-center gap-2">
           <button
             type="button"
-            @click="handleSimulateNextDay"
-            class="rounded-xl border border-[#C5E4FA] bg-[#EAF5FD] px-3 py-1.5 text-xs font-medium text-[#2D6BE4] transition hover:bg-blue-100 cursor-pointer"
-            title="Simulasikan login di hari berikutnya"
-          >
-            Simulasi Hari Berikutnya (+1)
-          </button>
-          <button
-            type="button"
             @click="showStreakBanner = false"
             aria-label="Tutup pengingat streak"
             class="flex h-7 w-7 items-center justify-center rounded-lg text-xs text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 cursor-pointer"
@@ -124,8 +135,11 @@ function scrollToLeaderboard() {
 
       <!-- Hero Banner Konsep Awal EQuest (2 Kolom: Ilustrasi Ruang Belajar HD + Sapaan & CTA) -->
       <section class="grid items-center gap-8 rounded-3xl border border-[#C5E4FA] bg-white p-6 shadow-2xs sm:p-8 lg:grid-cols-[1.05fr_0.95fr]">
-        <!-- Kiri: Kartu Ilustrasi Workspace Belajar HD -->
-        <div class="relative flex min-h-[250px] flex-col justify-between overflow-hidden rounded-2xl bg-gradient-to-br from-[#2D6BE4] via-[#3B82F6] to-[#60A5FA] p-6 text-white sm:min-h-[280px]">
+        <!-- Kiri: Kartu Ilustrasi Workspace Belajar HD (Mengikuti Tema Aktif) -->
+        <div
+          class="relative flex min-h-[250px] flex-col justify-between overflow-hidden rounded-2xl p-6 text-white sm:min-h-[280px]"
+          style="background-image: linear-gradient(135deg, var(--eq-banner-from, #2D6BE4), var(--eq-banner-via, #3B82F6), var(--eq-banner-to, #60A5FA));"
+        >
           <!-- Latar Belakang Ilustrasi HD Vector (Buku, Grafik Progres, Gelembung Pembahasan, & Centang) -->
           <svg
             class="pointer-events-none absolute inset-0 h-full w-full"
@@ -136,11 +150,11 @@ function scrollToLeaderboard() {
             <defs>
               <radialGradient id="eqGlow1" cx="82%" cy="22%" r="52%">
                 <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28" />
-                <stop offset="100%" stop-color="#2D6BE4" stop-opacity="0" />
+                <stop offset="100%" style="stop-color: var(--eq-banner-from, #2D6BE4);" stop-opacity="0" />
               </radialGradient>
               <radialGradient id="eqGlow2" cx="15%" cy="88%" r="48%">
-                <stop offset="0%" stop-color="#93C5FD" stop-opacity="0.35" />
-                <stop offset="100%" stop-color="#2D6BE4" stop-opacity="0" />
+                <stop offset="0%" style="stop-color: var(--eq-banner-accent, #93C5FD);" stop-opacity="0.38" />
+                <stop offset="100%" style="stop-color: var(--eq-banner-from, #2D6BE4);" stop-opacity="0" />
               </radialGradient>
             </defs>
 
@@ -148,7 +162,7 @@ function scrollToLeaderboard() {
             <rect width="600" height="320" fill="url(#eqGlow2)" />
 
             <!-- Lengkung lembut latar belakang -->
-            <path d="M0 245 Q150 205 310 248 T600 225 L600 320 L0 320 Z" fill="#1E40AF" fill-opacity="0.22" />
+            <path d="M0 245 Q150 205 310 248 T600 225 L600 320 L0 320 Z" style="fill: var(--eq-banner-wave, #1E40AF);" fill-opacity="0.24" />
 
             <!-- Kartu Mockup Catatan Soal di Tengah-Kanan Background -->
             <g transform="translate(275, 42) rotate(3)">
@@ -156,16 +170,16 @@ function scrollToLeaderboard() {
               <circle cx="32" cy="34" r="12" fill="#FFFFFF" fill-opacity="0.28" />
               <path d="M27 34l3.5 3.5L38 30" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
               <rect x="54" y="26" width="120" height="8" rx="4" fill="#FFFFFF" fill-opacity="0.65" />
-              <rect x="54" y="40" width="84" height="6" rx="3" fill="#E0F2FE" fill-opacity="0.55" />
+              <rect x="54" y="40" width="84" height="6" rx="3" style="fill: var(--eq-banner-tint, #E0F2FE);" fill-opacity="0.6" />
 
               <!-- Garis pembahasan -->
               <rect x="24" y="68" width="218" height="36" rx="10" fill="#FFFFFF" fill-opacity="0.14" />
               <rect x="36" y="79" width="150" height="6" rx="3" fill="#FFFFFF" fill-opacity="0.65" />
-              <rect x="36" y="90" width="110" height="5" rx="2.5" fill="#DBEAFE" fill-opacity="0.55" />
+              <rect x="36" y="90" width="110" height="5" rx="2.5" style="fill: var(--eq-banner-tint, #DBEAFE);" fill-opacity="0.6" />
 
               <!-- Bar progress mini -->
               <rect x="24" y="120" width="218" height="8" rx="4" fill="#FFFFFF" fill-opacity="0.2" />
-              <rect x="24" y="120" width="158" height="8" rx="4" fill="#93C5FD" />
+              <rect x="24" y="120" width="158" height="8" rx="4" style="fill: var(--eq-banner-accent, #93C5FD);" />
               <rect x="24" y="142" width="76" height="18" rx="9" fill="#FFFFFF" fill-opacity="0.24" />
               <rect x="110" y="142" width="90" height="18" rx="9" fill="#FFFFFF" fill-opacity="0.16" />
             </g>
@@ -173,12 +187,12 @@ function scrollToLeaderboard() {
             <!-- Ikon Buku Terbuka HD di Kiri -->
             <g transform="translate(52, 85)" opacity="0.28">
               <path d="M12 20C12 12 22 8 36 8H74C79 8 82 11 82 16V102C76 96 64 94 48 94H20C15 94 12 91 12 86V20Z" fill="#FFFFFF" />
-              <path d="M152 20C152 12 142 8 128 8H90C85 8 82 11 82 16V102C88 96 100 94 116 94H144C149 94 152 91 152 86V20Z" fill="#DBEAFE" />
+              <path d="M152 20C152 12 142 8 128 8H90C85 8 82 11 82 16V102C88 96 100 94 116 94H144C149 94 152 91 152 86V20Z" style="fill: var(--eq-banner-tint, #DBEAFE);" />
             </g>
 
             <!-- Bintang & aksen bersih -->
             <circle cx="220" cy="48" r="4" fill="#FFFFFF" fill-opacity="0.45" />
-            <circle cx="540" cy="245" r="6" fill="#DBEAFE" fill-opacity="0.4" />
+            <circle cx="540" cy="245" r="6" style="fill: var(--eq-banner-tint, #DBEAFE);" fill-opacity="0.45" />
             <circle cx="48" cy="44" r="3" fill="#FFFFFF" fill-opacity="0.5" />
           </svg>
 
@@ -196,7 +210,7 @@ function scrollToLeaderboard() {
             <p class="text-sm font-semibold text-white sm:text-base">
               Pahami Konsep, Bukan Sekadar Jawaban
             </p>
-            <p class="text-xs leading-relaxed text-sky-100">
+            <p class="text-xs leading-relaxed text-white/90">
               Setiap langkah soal dijelaskan dengan bahasa sederhana agar kamu makin paham sebelum mengumpulkan tugas.
             </p>
           </div>
@@ -234,10 +248,10 @@ function scrollToLeaderboard() {
       </section>
 
       <!-- 4 Kartu Statistik Sesuai Konsep Awal (Font Konsisten) -->
-      <section class="grid grid-cols-2 gap-4 sm:gap-5 lg:grid-cols-4">
+      <section class="grid grid-cols-2 gap-3 sm:gap-5 lg:grid-cols-4">
         <RouterLink
           to="/progress"
-          class="rounded-2xl border border-[#C5E4FA] bg-white p-5 shadow-2xs transition hover:border-[#2D6BE4]"
+          class="rounded-2xl border border-[#C5E4FA] bg-white p-4 shadow-2xs transition hover:border-[#2D6BE4] sm:p-5"
         >
           <p class="text-xs font-medium text-slate-500 sm:text-sm">Total XP</p>
           <p class="mt-1.5 text-2xl font-semibold text-[#0A2540] sm:text-3xl">
@@ -247,7 +261,7 @@ function scrollToLeaderboard() {
 
         <RouterLink
           to="/blind-box"
-          class="rounded-2xl border border-[#C5E4FA] bg-white p-5 shadow-2xs transition hover:border-[#2D6BE4]"
+          class="rounded-2xl border border-[#C5E4FA] bg-white p-4 shadow-2xs transition hover:border-[#2D6BE4] sm:p-5"
         >
           <p class="text-xs font-medium text-slate-500 sm:text-sm">Tiket Blind Box</p>
           <p class="mt-1.5 text-2xl font-semibold text-[#0A2540] sm:text-3xl">
@@ -257,7 +271,7 @@ function scrollToLeaderboard() {
 
         <RouterLink
           to="/progress"
-          class="rounded-2xl border border-[#C5E4FA] bg-white p-5 shadow-2xs transition hover:border-[#2D6BE4]"
+          class="rounded-2xl border border-[#C5E4FA] bg-white p-4 shadow-2xs transition hover:border-[#2D6BE4] sm:p-5"
         >
           <p class="text-xs font-medium text-slate-500 sm:text-sm">Hari Streak</p>
           <p class="mt-1.5 text-2xl font-semibold text-[#2D6BE4] sm:text-3xl">
@@ -267,7 +281,7 @@ function scrollToLeaderboard() {
 
         <RouterLink
           to="/riwayat"
-          class="rounded-2xl border border-[#C5E4FA] bg-white p-5 shadow-2xs transition hover:border-[#2D6BE4]"
+          class="rounded-2xl border border-[#C5E4FA] bg-white p-4 shadow-2xs transition hover:border-[#2D6BE4] sm:p-5"
         >
           <p class="text-xs font-medium text-slate-500 sm:text-sm">Soal Selesai</p>
           <p class="mt-1.5 text-2xl font-semibold text-[#0A2540] sm:text-3xl">
@@ -413,86 +427,11 @@ function scrollToLeaderboard() {
       </section>
 
       <!-- Papan Peringkat Akun Pengguna Nyata (#peringkat) -->
-      <section id="peringkat" class="rounded-2xl border border-[#C5E4FA] bg-white p-6 shadow-2xs">
-        <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
-          <div>
-            <h2 class="text-base font-semibold text-[#0A2540] sm:text-lg">
-              Peringkat Pengguna
-            </h2>
-            <p class="mt-0.5 text-xs text-slate-500">
-              Urutan peringkat akun pengguna yang terdaftar di EQuest berdasarkan Total XP, soal selesai, dan streak harian.
-            </p>
-          </div>
-          <span class="rounded-full bg-[#EAF5FD] px-3.5 py-1 text-xs font-medium text-[#2D6BE4]">
-            Peringkatmu: #{{ currentUserRank }} dari {{ leaderboard.length }}
-          </span>
-        </div>
-
-        <div v-if="leaderboard.length > 0" class="mt-4 divide-y divide-slate-100">
-          <div
-            v-for="item in leaderboard"
-            :key="item.email"
-            class="flex flex-wrap items-center justify-between gap-3 rounded-xl px-3.5 py-3 transition"
-            :class="item.isCurrentUser ? 'bg-[#EAF5FD]/80' : 'hover:bg-slate-50/70'"
-          >
-            <div class="flex items-center gap-3">
-              <span
-                class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-xs font-semibold"
-                :class="
-                  item.rank <= 3
-                    ? 'bg-[#2D6BE4] text-white'
-                    : 'bg-slate-100 text-slate-600'
-                "
-              >
-                #{{ item.rank }}
-              </span>
-
-              <div
-                class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-white"
-                :class="item.isCurrentUser ? 'bg-[#2D6BE4]' : 'bg-slate-500'"
-              >
-                {{ item.name?.charAt(0).toUpperCase() || 'U' }}
-              </div>
-
-              <div>
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <p class="text-sm font-medium text-[#0A2540]">
-                    {{ item.name }}
-                  </p>
-                  <span
-                    v-if="item.isCurrentUser"
-                    class="rounded-full bg-[#2D6BE4] px-2 py-0.5 text-[10px] font-medium text-white"
-                  >
-                    Kamu
-                  </span>
-                  <span class="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600">
-                    {{ item.tierLabel }}
-                  </span>
-                </div>
-                <p class="text-[11px] text-slate-400">
-                  {{ item.email }}
-                </p>
-              </div>
-            </div>
-
-            <div class="flex flex-wrap items-center gap-2.5 text-xs">
-              <span class="rounded-lg bg-[#EAF5FD] px-2.5 py-1 font-medium text-[#2D6BE4]">
-                {{ item.streak }} hari streak
-              </span>
-              <span class="rounded-lg bg-emerald-50 px-2.5 py-1 font-medium text-emerald-700">
-                {{ item.soalSelesai }} soal
-              </span>
-              <span class="min-w-[72px] text-right text-sm font-semibold text-[#0A2540]">
-                {{ item.xp }} XP
-              </span>
-            </div>
-          </div>
-        </div>
-
-        <p v-else class="py-6 text-center text-xs text-slate-500">
-          Masuk dengan akunmu untuk melihat posisi peringkat di EQuest.
-        </p>
-      </section>
+      <LeaderboardSection
+        :current-user-email="currentUser?.email || ''"
+        title="Peringkat Pengguna"
+        subtitle="Urutan peringkat akun pengguna berdasarkan Total XP, soal selesai, dan streak harian. Klik nama untuk membuka profil."
+      />
     </main>
   </div>
 </template>

@@ -3,12 +3,14 @@ import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import Navbar from '../components/Navbar.vue'
 import {
+  API_BASE_URL,
   getCurrentUser,
   getUserTasks,
   saveUserTasks,
   getUserStats,
   saveUserStats,
   buildQuestionsFromText,
+  generateQuestionObject,
   DEFAULT_DATABASE_QUESTIONS,
 } from '../utils/equestState'
 
@@ -84,22 +86,21 @@ async function handleContinue() {
     }
   }
 
-  // Bangun daftar soal sesuai persis dengan yang diketik pengguna
-  let taskQuestions = extractedText
-    ? buildQuestionsFromText(extractedText)
-    : JSON.parse(JSON.stringify(DEFAULT_DATABASE_QUESTIONS))
+  // Bangun daftar soal awal dari teks pengguna menggunakan parser terstruktur anti-pemecahan kalimat
+  let taskQuestions = extractedText ? buildQuestionsFromText(extractedText) : []
+  let analyzeErrorMsg = ''
 
-  // Coba hubungi backend AI (/api/analyze) jika server aktif & memiliki Gemini API Key
+  // Hubungi backend AI (/api/analyze) untuk ekstraksi teks/gambar/PDF & analisis soal utuh
   if (extractedText || selectedFile.value?.raw) {
     try {
       const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), 6000)
+      const timer = setTimeout(() => controller.abort(), 25000)
 
       const formData = new FormData()
       if (extractedText) formData.append('questionText', extractedText)
       if (selectedFile.value?.raw) formData.append('file', selectedFile.value.raw)
 
-      const res = await fetch('http://localhost:3000/api/analyze', {
+      const res = await fetch(`${API_BASE_URL}/api/analyze`, {
         method: 'POST',
         body: formData,
         signal: controller.signal,
@@ -110,20 +111,41 @@ async function handleContinue() {
         const data = await res.json()
         if (Array.isArray(data.questions) && data.questions.length > 0) {
           taskQuestions = data.questions
+        } else if (Array.isArray(data.segmentedTexts) && data.segmentedTexts.length > 0) {
+          taskQuestions = data.segmentedTexts.map((seg, idx) => generateQuestionObject(seg, idx))
         }
+      } else {
+        const errPayload = await res.json().catch(() => ({}))
+        analyzeErrorMsg = errPayload?.message || ''
       }
     } catch (_) {
-      // Gunakan hasil buildQuestionsFromText lokal yang cepat dan akurat
+      // Jika teks tersedia, gunakan hasil buildQuestionsFromText lokal yang mengikuti aturan segmentasi yang sama
     }
+  }
+
+  // Jika pengguna mengunggah gambar/PDF tanpa teks ketikan tetapi ekstraksi AI gagal, tampilkan pesan error yang jujur (jangan suntikkan 10 soal dummy!)
+  if (taskQuestions.length === 0) {
+    if (!extractedText && selectedFile.value?.raw) {
+      isAnalyzing.value = false
+      errorMessage.value =
+        analyzeErrorMsg ||
+        'Gagal mengekstrak teks soal dari file yang diunggah. Pastikan server AI aktif atau tempelkan teks soal pada kolom di bawah.'
+      return
+    }
+    taskQuestions = JSON.parse(JSON.stringify(DEFAULT_DATABASE_QUESTIONS))
   }
 
   const email = user.email
   const existingTasks = getUserTasks(email)
 
   const newTaskId = Date.now()
-  const shortTitle = extractedText
-    ? `Soal: ${taskQuestions[0]?.question?.slice(0, 35) || 'Latihan'}${taskQuestions[0]?.question?.length > 35 ? '...' : ''}`
-    : null
+  const singleLinePreview = (taskQuestions[0]?.question || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const shortTitle =
+    extractedText || singleLinePreview
+      ? `Soal: ${singleLinePreview.slice(0, 38) || 'Latihan'}${singleLinePreview.length > 38 ? '...' : ''}`
+      : null
   const fileName = selectedFile.value?.name || shortTitle || 'soal_latihan.pdf'
   const fileType = selectedFile.value?.type || (extractedText ? 'TEKS' : 'PDF')
   const fileSize = selectedFile.value?.size || `${Math.max(1, Math.ceil((extractedText.length || 500) / 1024))} KB`
@@ -173,10 +195,10 @@ async function handleContinue() {
   <div class="min-h-screen bg-[#D8EDFB] text-[#0f2852] font-sans antialiased">
     <Navbar />
 
-    <main class="mx-auto max-w-[1280px] px-6 pb-12 pt-6 sm:px-8">
+    <main class="mx-auto max-w-[1280px] px-4 pb-12 pt-6 sm:px-8">
       <!-- Judul Halaman -->
       <section class="mb-6">
-        <h1 class="text-2xl font-semibold text-[#0A2540]">
+        <h1 class="text-xl font-semibold text-[#0A2540] sm:text-2xl">
           Upload Soal
         </h1>
         <p class="mt-1 text-xs text-slate-600 sm:text-sm">
@@ -185,19 +207,19 @@ async function handleContinue() {
       </section>
 
       <!-- Main Box Container Card -->
-      <div class="rounded-3xl border border-[#C5E4FA] bg-white p-7 shadow-2xs sm:p-10">
-        <div class="grid items-center gap-10 lg:grid-cols-[360px_1fr]">
+      <div class="rounded-3xl border border-[#C5E4FA] bg-white p-5 shadow-2xs sm:p-10">
+        <div class="grid items-center gap-6 lg:grid-cols-[360px_1fr] lg:gap-10">
           <!-- Robot Mascot -->
           <div class="flex items-center justify-center">
             <img
               src="../assets/images/robot_nunjuk.png"
               alt="Mascot EQuest"
-              class="max-h-[340px] w-auto object-contain"
+              class="max-h-[220px] w-auto object-contain sm:max-h-[340px]"
             />
           </div>
 
           <!-- Kanan: Form Upload / Status Uploaded -->
-          <div>
+          <div class="min-w-0">
             <!-- Hidden File Input -->
             <input
               ref="fileInput"
@@ -219,7 +241,7 @@ async function handleContinue() {
               </div>
 
               <!-- File Info Card -->
-              <div class="flex items-center gap-5 rounded-2xl bg-[#EAF5FD] p-6">
+              <div class="flex items-center gap-4 rounded-2xl bg-[#EAF5FD] p-4 sm:gap-5 sm:p-6">
                 <div class="flex h-14 w-12 shrink-0 items-center justify-center rounded-xl border border-slate-300 bg-white shadow-2xs">
                   <svg
                     class="h-7 w-7 text-slate-700"
@@ -231,15 +253,15 @@ async function handleContinue() {
                   </svg>
                 </div>
 
-                <div>
-                  <p class="text-sm font-semibold text-[#0A2540] sm:text-base">
+                <div class="min-w-0 flex-1">
+                  <p class="break-all text-sm font-semibold text-[#0A2540] sm:text-base">
                     {{ selectedFile?.name }} &bull; {{ selectedFile?.type }} &bull; {{ selectedFile?.size }}
                   </p>
                 </div>
               </div>
 
               <!-- Tombol Aksi -->
-              <div class="flex justify-end gap-4 pt-4">
+              <div class="flex flex-wrap justify-end gap-3 pt-4 sm:gap-4">
                 <button
                   type="button"
                   @click="handleReset"

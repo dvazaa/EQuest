@@ -1,21 +1,201 @@
 // State Management EQuest sesuai skema SDD dan Desain Figma
 // Menyimpan progres secara permanen per akun (berdasarkan email unik masing-masing pengguna)
-// Tidak pernah menghapus progres akun yang sudah tersimpan!
+// Autentikasi sesi & kepemilikan data diverifikasi melalui JWT backend.
 
-function syncAccountToServer(email) {
-  if (!email) return
+import { DEFAULT_AVATAR_ID, isValidAvatarId, resolveAvatarId } from './avatarCatalog.js'
+import { segmentQuestionsFromText } from './questionParser.js'
+
+export const API_BASE_URL =
+  (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL
+    ? String(import.meta.env.VITE_API_BASE_URL).trim().replace(/\/+$/, '')
+    : '') || 'http://localhost:3000'
+export const AUTH_TOKEN_KEY = 'equestToken'
+
+export function getAuthToken() {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(AUTH_TOKEN_KEY) || '' : ''
+  } catch (_) {
+    return ''
+  }
+}
+
+export function setAuthToken(token) {
+  try {
+    if (typeof localStorage === 'undefined') return
+    if (token) {
+      localStorage.setItem(AUTH_TOKEN_KEY, String(token))
+    } else {
+      localStorage.removeItem(AUTH_TOKEN_KEY)
+    }
+  } catch (e) {
+    console.error('Error writing auth token:', e)
+  }
+}
+
+export function clearAuthToken() {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(AUTH_TOKEN_KEY)
+    }
+  } catch (_) {}
+}
+
+export function getAuthHeaders() {
+  const token = getAuthToken()
+  return token ? { Authorization: `Bearer ${token}` } : {}
+}
+
+export function hasValidSession() {
+  return Boolean(getCurrentUser()?.email && getAuthToken())
+}
+
+function sanitizeLocalUserRecord(user) {
+  if (!user) return null
+  return {
+    id: user.id,
+    name: user.name,
+    email: (user.email || '').trim().toLowerCase(),
+    avatar: resolveAvatarId(user.avatar),
+    provider: user.provider || 'email',
+    picture: null,
+    createdAt: user.createdAt || new Date().toLocaleDateString('id-ID'),
+  }
+}
+
+function applyAuthoritativeStreakFromServer(email, streakInfo) {
+  if (!email || !streakInfo || typeof streakInfo !== 'object') return
+  const normalized = email.trim().toLowerCase()
+  const key = getStatsKey(normalized)
+  const existing = readStorage(key, null)
+  if (!existing || typeof existing !== 'object') return
+
+  const nextStreak = Math.max(1, Math.floor(Number(streakInfo.streak) || 1))
+  const changed =
+    existing.streak !== nextStreak ||
+    existing.lastLoginDate !== streakInfo.lastLoginDate ||
+    existing.streakAuthoritative !== true
+
+  existing.streak = nextStreak
+  existing.previousStreak = Math.max(0, Math.floor(Number(streakInfo.previousStreak) || 0))
+  existing.lastLoginDate = streakInfo.lastLoginDate || getMakassarDateKey()
+  existing.streakStartedDate = streakInfo.streakStartedDate || existing.streakStartedDate || null
+  existing.streakIncreasedDate = streakInfo.streakIncreasedDate ?? null
+  existing.streakResetDate = streakInfo.streakResetDate ?? null
+  if (Array.isArray(streakInfo.loginDates)) {
+    existing.loginDates = streakInfo.loginDates
+  }
+  existing.streakTimezone = STREAK_TIMEZONE
+  existing.streakAuthoritative = true
+  existing.badges = evaluateBadges(existing)
+  writeStorage(key, existing)
+
+  if (changed && typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('equest-stats-updated'))
+  }
+}
+
+function applyAuthoritativePremiumFromServer(email, premiumInfo) {
+  if (!email || !premiumInfo || typeof premiumInfo !== 'object') return
+  const normalized = email.trim().toLowerCase()
+  const key = getStatsKey(normalized)
+  const existing = readStorage(key, null)
+  if (!existing || typeof existing !== 'object') return
+
+  const isActive = Boolean(
+    premiumInfo.isPremium &&
+      (premiumInfo.premiumPlan === 'monthly' || premiumInfo.premiumPlan === 'semester')
+  )
+  const nextPlan = isActive ? premiumInfo.premiumPlan : 'free'
+  const changed =
+    existing.isPremium !== isActive ||
+    existing.premiumPlan !== nextPlan ||
+    existing.premiumInvoice !== (isActive ? premiumInfo.premiumInvoice || null : null) ||
+    existing.premiumAuthoritative !== true
+
+  existing.isPremium = isActive
+  existing.premiumPlan = nextPlan
+  existing.premiumActivatedAt = isActive ? premiumInfo.premiumActivatedAt || null : null
+  existing.premiumExpiresAt = isActive ? premiumInfo.premiumExpiresAt || null : null
+  existing.premiumPaymentMethod = isActive ? premiumInfo.premiumPaymentMethod || null : null
+  existing.premiumInvoice = isActive ? premiumInfo.premiumInvoice || null : null
+  existing.premiumPayerInfo = isActive ? premiumInfo.premiumPayerInfo || null : null
+  existing.lastPremiumBonusTickets = isActive
+    ? Math.max(0, Math.floor(Number(premiumInfo.lastPremiumBonusTickets) || 0))
+    : 0
+  existing.premiumAuthoritative = true
+  existing.badges = evaluateBadges(existing)
+  writeStorage(key, existing)
+
+  if (changed && typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('equest-stats-updated'))
+  }
+}
+
+let currentAccountSyncPromise = null
+
+export function syncAccountToServer(email) {
+  if (!email) return Promise.resolve(false)
   try {
     const normalized = email.trim().toLowerCase()
+    const token = getAuthToken()
+    const currentEmail = getCurrentUser()?.email?.trim().toLowerCase()
+    if (!token || currentEmail !== normalized) return Promise.resolve(false)
+
     const stats = readStorage(getStatsKey(normalized), null)
     const tasks = readStorage(getTaskKey(normalized), null)
     const history = readStorage(getHistoryKey(normalized), null)
-    fetch('http://localhost:3000/api/account-data', {
+
+    const runPromise = fetch(`${API_BASE_URL}/api/account-data`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...getAuthHeaders(),
+      },
       body: JSON.stringify({ email: normalized, stats, tasks, history }),
-    }).catch(() => {})
+    })
+      .then(async (resp) => {
+        if (resp.status === 401) {
+          logoutUser()
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('equest-auth-expired', { detail: 'expired' }))
+          }
+          return false
+        }
+        if (resp.ok) {
+          const data = await resp.json().catch(() => null)
+          if (data?.streakInfo) {
+            applyAuthoritativeStreakFromServer(normalized, data.streakInfo)
+          }
+          if (data?.premiumInfo) {
+            applyAuthoritativePremiumFromServer(normalized, data.premiumInfo)
+          }
+          if (typeof data?.authoritativeTickets === 'number') {
+            const stKey = getStatsKey(normalized)
+            const curSt = readStorage(stKey, null)
+            if (curSt && typeof curSt === 'object' && curSt.tickets !== data.authoritativeTickets) {
+              curSt.tickets = data.authoritativeTickets
+              writeStorage(stKey, curSt)
+              if (typeof window !== 'undefined') {
+                window.dispatchEvent(new Event('equest-stats-updated'))
+              }
+            }
+          }
+          return true
+        }
+        return false
+      })
+      .catch(() => false)
+      .finally(() => {
+        if (currentAccountSyncPromise === runPromise) {
+          currentAccountSyncPromise = null
+        }
+      })
+
+    currentAccountSyncPromise = runPromise
+    return runPromise
   } catch (_) {
     // Abaikan jika server sedang offline, data tetap aman di localStorage per akun
+    return Promise.resolve(false)
   }
 }
 
@@ -48,25 +228,541 @@ export function getCurrentUser() {
   return readStorage('equestUser', null)
 }
 
-export function setCurrentUser(user) {
-  writeStorage('equestUser', user)
-  if (user?.email) {
-    // Deteksi & perbarui streak login harian secara otomatis
-    checkAndUpdateDailyStreak(user.email)
+export function setCurrentUser(user, options = {}) {
+  const { skipServerSync = false } = options
+  const cleanUser = sanitizeLocalUserRecord(user)
+  writeStorage('equestUser', cleanUser)
+  if (cleanUser?.email) {
     // Terapkan tema spesial milik akun ini
-    applySavedTheme(user.email)
-    // Sinkronkan cadangan data akun ke server secara otomatis
-    syncAccountToServer(user.email)
+    applySavedTheme(cleanUser.email)
+    // Saat login awal (skipServerSync=true), tunggu hydrateAccountFromServer mengambil data otoritatif MySQL lebih dulu
+    if (!skipServerSync) {
+      checkAndUpdateDailyStreak(cleanUser.email, { skipServerSync: false })
+      syncAccountToServer(cleanUser.email)
+    }
   }
 }
 
 export function logoutUser() {
-  localStorage.removeItem('equestUser')
+  clearAuthToken()
+  if (typeof localStorage !== 'undefined') {
+    localStorage.removeItem('equestUser')
+  }
   if (typeof document !== 'undefined') {
     document.documentElement.setAttribute('data-equest-theme', 'blue')
   }
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('equest-theme-changed', { detail: 'blue' }))
+    window.dispatchEvent(new Event('equest-stats-updated'))
+  }
+}
+
+function mergeStatsSafely(localStats, serverStats, email) {
+  if (!localStats && !serverStats) return null
+  if (!localStats) {
+    const copy = { ...serverStats }
+    normalizeAccountCollections(copy, email)
+    copy.badges = evaluateBadges(copy)
+    return copy
+  }
+  if (!serverStats) return localStats
+
+  const localXp = Number(localStats.xp) || 0
+  const serverXp = Number(serverStats.xp) || 0
+  const localFigCount = Array.isArray(localStats.unlockedFigures) ? localStats.unlockedFigures.length : 0
+  const serverFigCount = Array.isArray(serverStats.unlockedFigures) ? serverStats.unlockedFigures.length : 0
+
+  const base =
+    serverXp > localXp || serverFigCount > localFigCount
+      ? { ...localStats, ...serverStats }
+      : { ...serverStats, ...localStats }
+
+  // Kepemilikan figur, tema spesial, tiket, dan riwayat Blind Box selalu menjadikan MySQL sebagai sumber kebenaran utama
+  if (Array.isArray(serverStats.unlockedFigures)) {
+    base.unlockedFigures = Array.from(new Set(serverStats.unlockedFigures.filter(Boolean)))
+  } else {
+    base.unlockedFigures = Array.from(
+      new Set(Array.isArray(localStats.unlockedFigures) ? localStats.unlockedFigures : [])
+    )
+  }
+
+  if (Array.isArray(serverStats.unlockedThemes)) {
+    base.unlockedThemes = Array.from(new Set(['blue', ...serverStats.unlockedThemes.filter(Boolean)]))
+  } else {
+    base.unlockedThemes = Array.from(
+      new Set(['blue', ...(Array.isArray(localStats.unlockedThemes) ? localStats.unlockedThemes : [])])
+    )
+  }
+
+  if (serverStats.tickets !== undefined) {
+    base.tickets = Math.max(0, Math.floor(Number(serverStats.tickets) || 0))
+  }
+  if (Array.isArray(serverStats.rewards)) {
+    base.rewards = serverStats.rewards
+  }
+  if (typeof serverStats.blindBoxBadgeUnlocked === 'boolean') {
+    base.blindBoxBadgeUnlocked = serverStats.blindBoxBadgeUnlocked
+  }
+
+  base.xp = Math.max(localXp, serverXp)
+  base.xpMonth = Math.max(Number(localStats.xpMonth) || 0, Number(serverStats.xpMonth) || 0)
+  // Streak selalu mengikuti nilai otoritatif server (zona waktu Asia/Makassar) agar tidak bisa dimanipulasi di localStorage
+  if (serverStats.streakAuthoritative || serverStats.streak !== undefined) {
+    base.streak = Math.max(1, Math.floor(Number(serverStats.streak) || 1))
+    base.previousStreak = Math.max(0, Math.floor(Number(serverStats.previousStreak) || 0))
+    base.lastLoginDate = serverStats.lastLoginDate || localStats.lastLoginDate || getMakassarDateKey()
+    base.streakStartedDate = serverStats.streakStartedDate || localStats.streakStartedDate || null
+    base.streakIncreasedDate = serverStats.streakIncreasedDate ?? null
+    base.streakResetDate = serverStats.streakResetDate ?? null
+    if (Array.isArray(serverStats.loginDates)) {
+      base.loginDates = serverStats.loginDates
+    }
+    base.streakTimezone = STREAK_TIMEZONE
+    base.streakAuthoritative = true
+  } else {
+    base.streak = Math.max(Number(localStats.streak) || 0, Number(serverStats.streak) || 0)
+  }
+  base.soalSelesai = Math.max(Number(localStats.soalSelesai) || 0, Number(serverStats.soalSelesai) || 0)
+  base.completedLatihan = Math.max(
+    Number(localStats.completedLatihan) || 0,
+    Number(serverStats.completedLatihan) || 0
+  )
+  base.openedBoxes =
+    serverStats.openedBoxes !== undefined
+      ? Math.max(0, Math.floor(Number(serverStats.openedBoxes) || 0))
+      : Math.max(Number(localStats.openedBoxes) || 0, 0)
+  base.activeTheme =
+    (localStats.activeTheme && localStats.activeTheme !== 'blue'
+      ? localStats.activeTheme
+      : serverStats.activeTheme) || 'blue'
+
+  // Status Premium selalu mengikuti nilai otoritatif server (tidak bisa diaktifkan lewat localStorage)
+  if (serverStats.premiumAuthoritative || serverStats.isPremium !== undefined) {
+    const serverActive = Boolean(
+      serverStats.isPremium &&
+        (serverStats.premiumPlan === 'monthly' || serverStats.premiumPlan === 'semester')
+    )
+    base.isPremium = serverActive
+    base.premiumPlan = serverActive ? serverStats.premiumPlan : 'free'
+    base.premiumActivatedAt = serverActive ? serverStats.premiumActivatedAt || null : null
+    base.premiumExpiresAt = serverActive ? serverStats.premiumExpiresAt || null : null
+    base.premiumPaymentMethod = serverActive ? serverStats.premiumPaymentMethod || null : null
+    base.premiumInvoice = serverActive ? serverStats.premiumInvoice || null : null
+    base.premiumPayerInfo = serverActive ? serverStats.premiumPayerInfo || null : null
+    base.lastPremiumBonusTickets = serverActive
+      ? Math.max(0, Math.floor(Number(serverStats.lastPremiumBonusTickets) || 0))
+      : 0
+    base.premiumAuthoritative = true
+  }
+
+  normalizeAccountCollections(base, email)
+  base.badges = evaluateBadges(base)
+  return base
+}
+
+export async function hydrateAccountFromServer(email) {
+  if (!email) return false
+  const normalized = email.trim().toLowerCase()
+  const token = getAuthToken()
+  const currentEmail = getCurrentUser()?.email?.trim().toLowerCase()
+  if (!token || currentEmail !== normalized) return false
+
+  try {
+    // Tunggu sinkronisasi lokal yang sedang berjalan (bila ada) agar data baru tidak tertimpa
+    if (currentAccountSyncPromise) {
+      await currentAccountSyncPromise.catch(() => {})
+    }
+
+    const resp = await fetch(`${API_BASE_URL}/api/account-data/${encodeURIComponent(normalized)}`, {
+      method: 'GET',
+      headers: {
+        ...getAuthHeaders(),
+      },
+    })
+
+    if (resp.status === 401) {
+      logoutUser()
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('equest-auth-expired', { detail: 'expired' }))
+      }
+      return false
+    }
+
+    if (!resp.ok) return false
+    const result = await resp.json()
+
+    if (result?.streakInfo) {
+      applyAuthoritativeStreakFromServer(normalized, result.streakInfo)
+    }
+    if (result?.premiumInfo) {
+      applyAuthoritativePremiumFromServer(normalized, result.premiumInfo)
+    }
+
+    if (result?.found && result?.data) {
+      const serverData = result.data
+
+      if (serverData.stats) {
+        const localStats = readStorage(getStatsKey(normalized), null)
+        const mergedStats = mergeStatsSafely(localStats, serverData.stats, normalized)
+        if (mergedStats) {
+          writeStorage(getStatsKey(normalized), mergedStats)
+        }
+      }
+
+      // MySQL adalah sumber data utama (authoritative): sinkronkan daftar tugas & riwayat langsung dari MySQL
+      if (Array.isArray(serverData.tasks)) {
+        writeStorage(getTaskKey(normalized), serverData.tasks)
+      }
+
+      if (Array.isArray(serverData.history)) {
+        const localHistory = readStorage(getHistoryKey(normalized), null)
+        if (!Array.isArray(localHistory) || serverData.history.length > 0 || localHistory.length === 0) {
+          writeStorage(getHistoryKey(normalized), serverData.history)
+        }
+      }
+
+      applySavedTheme(normalized)
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('equest-tasks-updated'))
+        window.dispatchEvent(new Event('equest-stats-updated'))
+      }
+      return true
+    }
+
+    // Jika server belum punya backup progres akun ini, kirim progres lokal ke server
+    syncAccountToServer(normalized)
+    return false
+  } catch (_) {
+    return false
+  }
+}
+
+export function saveAuthSession(user, token, options = {}) {
+  const { skipServerSync = false } = options
+  const cleanUser = sanitizeLocalUserRecord(user)
+  if (!cleanUser?.email || !token) return null
+
+  setAuthToken(token)
+
+  // Simpan profil publik tanpa password ke cache leaderboard & sesi
+  const users = readStorage('equestUsers', [])
+  const normalizedEmail = cleanUser.email
+  const existingIdx = users.findIndex((u) => u.email?.trim().toLowerCase() === normalizedEmail)
+  if (existingIdx >= 0) {
+    const updated = { ...users[existingIdx], ...cleanUser }
+    delete updated.password
+    delete updated.passwordHash
+    users[existingIdx] = updated
+  } else {
+    users.push(cleanUser)
+  }
+  writeStorage('equestUsers', users)
+
+  // Pastikan struktur progres ada tanpa menimpa data lokal yang sudah tersimpan
+  initNewUserStats(normalizedEmail)
+  initNewUserTasks(normalizedEmail)
+  initNewUserHistory(normalizedEmail)
+
+  setCurrentUser(cleanUser, { skipServerSync })
+  return cleanUser
+}
+
+export async function registerWithBackend({ name, email, password, avatar = DEFAULT_AVATAR_ID }) {
+  try {
+    const resp = await fetch(`${API_BASE_URL}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: String(name || '').trim(),
+        email: String(email || '').trim().toLowerCase(),
+        password,
+        avatar,
+      }),
+    })
+    const data = await resp.json()
+    if (!resp.ok || !data?.success) {
+      return {
+        success: false,
+        code: data?.code,
+        message: data?.message || 'Registrasi gagal. Periksa kembali data yang dimasukkan.',
+      }
+    }
+
+    // Siapkan cache profil publik (tanpa password!) & progres awal dari 0
+    const normalized = data.user.email.trim().toLowerCase()
+    const users = readStorage('equestUsers', [])
+    if (!users.some((u) => u.email?.trim().toLowerCase() === normalized)) {
+      users.push(sanitizeLocalUserRecord(data.user))
+      writeStorage('equestUsers', users)
+    }
+    initNewUserStats(normalized)
+    initNewUserTasks(normalized)
+    initNewUserHistory(normalized)
+    if (data.streakInfo) {
+      applyAuthoritativeStreakFromServer(normalized, data.streakInfo)
+    }
+
+    return {
+      success: true,
+      token: data.token,
+      user: data.user,
+      message: data.message || 'Registrasi berhasil!',
+    }
+  } catch (err) {
+    return {
+      success: false,
+      message: 'Tidak dapat terhubung ke server autentikasi. Pastikan server backend sedang berjalan.',
+    }
+  }
+}
+
+export async function loginWithBackend({ email, password }) {
+  const normalizedEmail = String(email || '').trim().toLowerCase()
+  try {
+    const resp = await fetch(`${API_BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: normalizedEmail,
+        password,
+      }),
+    })
+    const data = await resp.json()
+
+    if (resp.ok && data?.success && data?.token && data?.user) {
+      const cleanUser = saveAuthSession(data.user, data.token, { skipServerSync: true })
+      if (data.streakInfo) {
+        applyAuthoritativeStreakFromServer(cleanUser.email, data.streakInfo)
+      }
+      await hydrateAccountFromServer(cleanUser.email)
+      return {
+        success: true,
+        token: data.token,
+        user: cleanUser,
+      }
+    }
+
+    // Strategi migrasi aman untuk akun lama dari localStorage sebelum sistem JWT
+    if (resp.status === 401 && data?.code === 'INVALID_CREDENTIALS') {
+      const legacyUsers = readStorage('equestUsers', [])
+      const matchedLegacy = legacyUsers.find(
+        (u) =>
+          u.email?.trim().toLowerCase() === normalizedEmail &&
+          u.provider !== 'google' &&
+          typeof u.password === 'string' &&
+          u.password.length > 0 &&
+          u.password === password
+      )
+
+      if (matchedLegacy) {
+        const migrateResp = await fetch(`${API_BASE_URL}/api/auth/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: matchedLegacy.name || normalizedEmail.split('@')[0],
+            email: normalizedEmail,
+            password,
+            avatar: matchedLegacy.avatar || '🎓',
+          }),
+        })
+        const migrateData = await migrateResp.json()
+        if (migrateResp.ok && migrateData?.success && migrateData?.token && migrateData?.user) {
+          const cleanUser = saveAuthSession(migrateData.user, migrateData.token)
+          await hydrateAccountFromServer(cleanUser.email)
+          syncAccountToServer(cleanUser.email)
+          return {
+            success: true,
+            migrated: true,
+            token: migrateData.token,
+            user: cleanUser,
+          }
+        }
+      }
+    }
+
+    return {
+      success: false,
+      code: data?.code,
+      message:
+        data?.message ||
+        'Email atau kata sandi salah. Periksa kembali atau daftar akun terlebih dahulu.',
+    }
+  } catch (err) {
+    return {
+      success: false,
+      message: 'Tidak dapat terhubung ke server autentikasi. Pastikan server backend sedang berjalan.',
+    }
+  }
+}
+
+export async function loginWithGoogleAccessToken(accessToken) {
+  if (!accessToken) {
+    return { success: false, message: 'Token Google tidak tersedia.' }
+  }
+  try {
+    const resp = await fetch(`${API_BASE_URL}/api/auth/google`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accessToken }),
+    })
+    const data = await resp.json()
+    if (!resp.ok || !data?.success || !data?.token || !data?.user) {
+      return {
+        success: false,
+        message: data?.message || 'Verifikasi akun Google oleh server gagal.',
+      }
+    }
+
+    const cleanUser = saveAuthSession(data.user, data.token, { skipServerSync: true })
+    if (data.streakInfo) {
+      applyAuthoritativeStreakFromServer(cleanUser.email, data.streakInfo)
+    }
+    await hydrateAccountFromServer(cleanUser.email)
+
+    const googleDisplay = {
+      email: cleanUser.email,
+      name: cleanUser.name,
+      avatar: '🌐',
+      picture: cleanUser.picture || null,
+    }
+    const existingGoogle = readStorage('equestGoogleAccounts', [])
+    const gIdx = existingGoogle.findIndex((a) => a.email?.toLowerCase() === cleanUser.email)
+    if (gIdx === -1) {
+      existingGoogle.unshift(googleDisplay)
+      writeStorage('equestGoogleAccounts', existingGoogle.slice(0, 3))
+    } else {
+      existingGoogle[gIdx] = googleDisplay
+      writeStorage('equestGoogleAccounts', existingGoogle)
+    }
+
+    return {
+      success: true,
+      token: data.token,
+      user: cleanUser,
+    }
+  } catch (err) {
+    return {
+      success: false,
+      message: 'Gagal menghubungi server EQuest untuk memverifikasi akun Google.',
+    }
+  }
+}
+
+export async function verifyCurrentSession() {
+  const user = getCurrentUser()
+  const token = getAuthToken()
+
+  if (!user && !token) {
+    return { authenticated: false, reason: 'none' }
+  }
+
+  // Jika ada sesi lama sebelum JWT tanpa token, minta login ulang tanpa menghapus progres
+  if (user && !token) {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem('equestUser')
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('equest-stats-updated'))
+    }
+    return { authenticated: false, reason: 'legacy_session' }
+  }
+
+  try {
+    const resp = await fetch(`${API_BASE_URL}/api/auth/me`, {
+      method: 'GET',
+      headers: {
+        ...getAuthHeaders(),
+      },
+    })
+
+    if (resp.status === 401) {
+      logoutUser()
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('equest-auth-expired', { detail: 'expired' }))
+      }
+      return { authenticated: false, reason: 'expired' }
+    }
+
+    if (!resp.ok) {
+      return { authenticated: Boolean(user), offline: true, user }
+    }
+
+    const data = await resp.json()
+    if (data?.success && data?.user) {
+      const cleanUser = sanitizeLocalUserRecord(data.user)
+      writeStorage('equestUser', cleanUser)
+      if (data.streakInfo) {
+        applyAuthoritativeStreakFromServer(cleanUser.email, data.streakInfo)
+      }
+      await hydrateAccountFromServer(cleanUser.email)
+      return { authenticated: true, user: cleanUser }
+    }
+
+    return { authenticated: false, reason: 'invalid' }
+  } catch (_) {
+    // Jika backend sedang mati sementara, jangan merusak sesi atau data lokal
+    return { authenticated: Boolean(user), offline: true, user }
+  }
+}
+
+export async function checkEmailResetBackend(email) {
+  const normalizedEmail = String(email || '').trim().toLowerCase()
+  try {
+    const resp = await fetch(`${API_BASE_URL}/api/auth/check-email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: normalizedEmail }),
+    })
+    if (!resp.ok) {
+      return {
+        exists: false,
+        networkError: true,
+        message: 'Gagal memeriksa akun di server. Coba beberapa saat lagi.',
+      }
+    }
+    const data = await resp.json()
+    return { ...data, source: 'backend' }
+  } catch (_) {
+    return {
+      exists: false,
+      networkError: true,
+      message: 'Tidak dapat terhubung ke server untuk memeriksa akun.',
+    }
+  }
+}
+
+export async function resetPasswordBackend(email, newPassword, verification = {}) {
+  const normalizedEmail = String(email || '').trim().toLowerCase()
+  const { currentPassword = '', googleAccessToken = '' } = verification || {}
+
+  try {
+    const resp = await fetch(`${API_BASE_URL}/api/auth/reset-password`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...getAuthHeaders(),
+      },
+      body: JSON.stringify({
+        email: normalizedEmail,
+        newPassword,
+        currentPassword,
+        googleAccessToken,
+      }),
+    })
+    const data = await resp.json()
+    if (resp.ok && data?.success) {
+      return { success: true, message: data.message }
+    }
+    return {
+      success: false,
+      code: data?.code,
+      message: data?.message || 'Verifikasi kepemilikan akun gagal. Kata sandi tidak diubah.',
+    }
+  } catch (_) {
+    return {
+      success: false,
+      message: 'Tidak dapat terhubung ke server autentikasi. Kata sandi tidak dapat diubah.',
+    }
   }
 }
 
@@ -122,20 +818,11 @@ export function saveUser(user) {
   return userData
 }
 
-export function updateUserPassword(email, newPassword) {
-  const users = getAllUsers()
-  const normalizedEmail = email.trim().toLowerCase()
-  const userIndex = users.findIndex(
-    (u) => u.email?.trim().toLowerCase() === normalizedEmail
-  )
-
-  if (userIndex === -1) {
-    return { success: false, message: 'Email tidak ditemukan dalam sistem.' }
+export function updateUserPassword() {
+  return {
+    success: false,
+    message: 'Perubahan kata sandi hanya diperbolehkan melalui verifikasi kepemilikan di server.',
   }
-
-  users[userIndex].password = newPassword
-  writeStorage('equestUsers', users)
-  return { success: true, message: 'Kata sandi berhasil diperbarui.' }
 }
 
 // Google Auth - Mendukung Akun Google Nyata
@@ -208,7 +895,7 @@ export function loadGoogleGsiScript() {
   })
 }
 
-export function startGoogleOAuthSelectAccount({ onSuccess, onError, onCancel } = {}) {
+function initGoogleAccessTokenFlow({ onToken, onError, onCancel } = {}) {
   const clientId = getCleanGoogleClientId()
   if (!clientId) {
     onError?.(new Error('VITE_GOOGLE_CLIENT_ID belum dikonfigurasi.'))
@@ -225,45 +912,10 @@ export function startGoogleOAuthSelectAccount({ onSuccess, onError, onCancel } =
       scope: 'openid email profile',
       callback: async (tokenResponse) => {
         if (tokenResponse?.error || !tokenResponse?.access_token) {
-          onError?.(new Error('Login dengan akun Google dibatalkan atau gagal.'))
+          onError?.(new Error('Autentikasi akun Google dibatalkan atau gagal.'))
           return
         }
-        try {
-          const userInfoResp = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-            headers: {
-              Authorization: `Bearer ${tokenResponse.access_token}`,
-            },
-          })
-          if (!userInfoResp.ok) {
-            throw new Error('Gagal mengambil profil akun Google.')
-          }
-          const profile = await userInfoResp.json()
-          const resolvedEmail = String(profile?.email || '').trim().toLowerCase()
-          if (!resolvedEmail) {
-            throw new Error('Email akun Google tidak ditemukan.')
-          }
-          const accountData = {
-            email: resolvedEmail,
-            name: String(profile?.name || resolvedEmail.split('@')[0]).trim(),
-            avatar: '🌐',
-            picture: profile?.picture || null,
-          }
-
-          const existing = readStorage('equestGoogleAccounts', [])
-          const foundIdx = existing.findIndex((a) => a.email?.toLowerCase() === resolvedEmail)
-          if (foundIdx === -1) {
-            existing.unshift(accountData)
-            writeStorage('equestGoogleAccounts', existing.slice(0, 3))
-          } else {
-            existing[foundIdx] = accountData
-            writeStorage('equestGoogleAccounts', existing)
-          }
-
-          const sessionUser = loginWithGoogle(accountData)
-          onSuccess?.(sessionUser)
-        } catch (profileErr) {
-          onError?.(profileErr instanceof Error ? profileErr : new Error('Gagal membaca data profil Google.'))
-        }
+        await onToken?.(tokenResponse.access_token)
       },
       error_callback: (err) => {
         if (err?.type === 'popup_closed') {
@@ -286,6 +938,34 @@ export function startGoogleOAuthSelectAccount({ onSuccess, onError, onCancel } =
       .catch((err) => onError?.(err))
   }
   return true
+}
+
+export function startGoogleOAuthSelectAccount({ onSuccess, onError, onCancel } = {}) {
+  return initGoogleAccessTokenFlow({
+    onError,
+    onCancel,
+    onToken: async (accessToken) => {
+      try {
+        const result = await loginWithGoogleAccessToken(accessToken)
+        if (!result?.success || !result?.user) {
+          throw new Error(result?.message || 'Verifikasi akun Google oleh backend gagal.')
+        }
+        onSuccess?.(result.user)
+      } catch (profileErr) {
+        onError?.(profileErr instanceof Error ? profileErr : new Error('Gagal memverifikasi akun Google.'))
+      }
+    },
+  })
+}
+
+export function requestGoogleVerificationToken({ onSuccess, onError, onCancel } = {}) {
+  return initGoogleAccessTokenFlow({
+    onError,
+    onCancel,
+    onToken: async (accessToken) => {
+      onSuccess?.(accessToken)
+    },
+  })
 }
 
 export function getStatsKey(email) {
@@ -509,209 +1189,9 @@ export function initNewUserStats(email) {
   return freshStats
 }
 
-export const FIGURE_CATEGORIES = [
-  'Hirono Art Toy',
-  'Superhero',
-  'Pokémon',
-  'Disney & Animasi',
-  'Cute & Cartoon',
-]
+import { FIGURE_CATEGORIES, COLLECTIBLE_FIGURES } from './figureCatalog'
 
-export const COLLECTIBLE_FIGURES = [
-  // Kategori: Hirono Art Toy
-  {
-    id: 'apple',
-    name: 'Apple Boy Figure',
-    category: 'Hirono Art Toy',
-    series: 'Hirono Collection #01',
-    rarity: 'Rare',
-    desc: 'Figur karakter bertudung apel merah dengan daun hijau, kacamata hitam di dahi, kaos merah, dan celana pendek denim.',
-  },
-  {
-    id: 'warrior',
-    name: 'Star Fort Figure',
-    category: 'Hirono Art Toy',
-    series: 'Hirono Shelter #02',
-    rarity: 'Epic',
-    desc: 'Figur karakter dengan tudung bintang kardus jahit dan kostum kotak benteng bertuliskan Keep Out.',
-  },
-  {
-    id: 'rose',
-    name: 'Rose Prince Figure',
-    category: 'Hirono Art Toy',
-    series: 'Hirono Le Petit Prince #03',
-    rarity: 'Legendary',
-    desc: 'Figur karakter bertudung kelopak mawar merah berlapis dengan jubah putih dan tangkai berduri di atas kawah bulan.',
-  },
-
-  // Kategori: Superhero
-  {
-    id: 'batman',
-    name: 'Batman Chibi Figure',
-    category: 'Superhero',
-    series: 'Hero Series #04',
-    rarity: 'Epic',
-    desc: 'Figur chibi Batman bertopeng hitam bertelinga lancip, lambang kelelawar kuning, sabuk utilitas emas, dan jubah sayap hitam.',
-  },
-  {
-    id: 'ironman',
-    name: 'Iron Man Chibi Figure',
-    category: 'Superhero',
-    series: 'Hero Series #05',
-    rarity: 'Legendary',
-    desc: 'Figur chibi Iron Man dengan armor merah-emas mengkilap serta mata dan reaktor dada cyan menyala.',
-  },
-  {
-    id: 'spiderman',
-    name: 'Spider-Man Chibi Figure',
-    category: 'Superhero',
-    series: 'Hero Series #06',
-    rarity: 'Epic',
-    desc: 'Figur chibi Spider-Man berkostum jaring merah-biru dengan mata putih besar dan pose mengepalkan tangan.',
-  },
-
-  // Kategori: Pokémon
-  {
-    id: 'pikachu',
-    name: 'Pikachu Figure',
-    category: 'Pokémon',
-    series: 'Poké Collection #07',
-    rarity: 'Rare',
-    desc: 'Figur Pikachu kuning ceria dengan pipi merah bulat, telinga berujung hitam, dan ekor petir khas.',
-  },
-  {
-    id: 'bulbasaur_stand',
-    name: 'Bulbasaur Classic Figure',
-    category: 'Pokémon',
-    series: 'Poké Collection #08',
-    rarity: 'Rare',
-    desc: 'Figur Bulbasaur hijau tosca bertotol gelap dengan taring mungil, lidah pink, dan umbi tanaman hijau di punggung.',
-  },
-  {
-    id: 'bulbasaur_wave',
-    name: 'Bulbasaur Chibi Wave Figure',
-    category: 'Pokémon',
-    series: 'Poké Collection #09',
-    rarity: 'Epic',
-    desc: 'Figur Bulbasaur duduk dengan mata tersenyum melengkung sambil melambaikan kaki depan dengan ceria.',
-  },
-  {
-    id: 'squirtle',
-    name: 'Squirtle Jump Figure',
-    category: 'Pokémon',
-    series: 'Poké Collection #10',
-    rarity: 'Rare',
-    desc: 'Figur Squirtle biru muda melompat ceria dengan cangkang kuning-coklat bertekstur dan ekor melingkar besar.',
-  },
-  {
-    id: 'jigglypuff',
-    name: 'Jigglypuff Figure',
-    category: 'Pokémon',
-    series: 'Poké Collection #11',
-    rarity: 'Rare',
-    desc: 'Figur Jigglypuff pink bulat menggemaskan dengan jambul keriting khas dan mata biru kehijauan lebar.',
-  },
-  {
-    id: 'gengar',
-    name: 'Gengar Figure',
-    category: 'Pokémon',
-    series: 'Poké Collection #12',
-    rarity: 'Epic',
-    desc: 'Figur vinyl Gengar ungu gelap dengan mata merah menyala, rambut berduri, dan senyum lebar khas.',
-  },
-  {
-    id: 'vulpix',
-    name: 'Vulpix Six-Tails Figure',
-    category: 'Pokémon',
-    series: 'Poké Collection #13',
-    rarity: 'Legendary',
-    desc: 'Figur Vulpix oranye lembut dengan jambul ikal, dada krem, dan enam ekor melingkar cantik.',
-  },
-
-  // Kategori: Disney & Animasi
-  {
-    id: 'stitch_boy',
-    name: 'Stitch Blue Figure',
-    category: 'Disney & Animasi',
-    series: 'Ohana Galaxy #14',
-    rarity: 'Legendary',
-    desc: 'Figur Stitch biru ceria yang merentangkan kedua tangan dengan telinga lebar bagian dalam pink.',
-  },
-  {
-    id: 'stitch_girl',
-    name: 'Angel Pink Figure',
-    category: 'Disney & Animasi',
-    series: 'Ohana Galaxy #15',
-    rarity: 'Legendary',
-    desc: 'Figur Angel berwarna pink lembut dengan dua antena panjang dan hiasan bunga sepatu pink di kepala.',
-  },
-  {
-    id: 'toothless',
-    name: 'Toothless Night Fury Figure',
-    category: 'Disney & Animasi',
-    series: 'Dragon Riders #16',
-    rarity: 'Legendary',
-    desc: 'Figur naga hitam Toothless duduk manis dengan mata hijau-kuning besar, sayap membentang, dan kuku krem.',
-  },
-  {
-    id: 'minion_duo',
-    name: 'Minion Goggles Figure',
-    category: 'Disney & Animasi',
-    series: 'Despicable Crew #17',
-    rarity: 'Rare',
-    desc: 'Figur Minion bermata dua dengan kacamata perak, senyum ramah, dan baju kodok denim biru.',
-  },
-  {
-    id: 'minion_one',
-    name: 'Minion Pointing Figure',
-    category: 'Disney & Animasi',
-    series: 'Despicable Crew #18',
-    rarity: 'Epic',
-    desc: 'Figur Minion bermata satu yang tersenyum lebar sambil mengangkat satu jari dengan sarung tangan hitam.',
-  },
-
-  // Kategori: Cute & Cartoon
-  {
-    id: 'capybara',
-    name: 'Capybara Boba Figure',
-    category: 'Cute & Cartoon',
-    series: 'Cute Companions #19',
-    rarity: 'Epic',
-    desc: 'Figur Capybara gembul berbulu coklat karamel yang sedang menyeruput cup Boba Milk Tea dengan sedotan putih.',
-  },
-  {
-    id: 'garfield',
-    name: 'Garfield Lazy Cat Figure',
-    category: 'Cute & Cartoon',
-    series: 'Classic Cartoon #20',
-    rarity: 'Rare',
-    desc: 'Figur kucing oranye Garfield duduk santai dengan mata mengantuk khas, hidung pink, dan belang hitam.',
-  },
-  {
-    id: 'spongebob_gardener',
-    name: 'SpongeBob Gardener Figure',
-    category: 'Cute & Cartoon',
-    series: 'Bikini Bottom #21',
-    rarity: 'Legendary',
-    desc: 'Figur SpongeBob bertopi jerami berkebun dengan baju kodok biru yang memegang sekop di atas rumput hijau.',
-  },
-  {
-    id: 'sandy_ukulele',
-    name: 'Sandy Ukulele Figure',
-    category: 'Cute & Cartoon',
-    series: 'Bikini Bottom #22',
-    rarity: 'Legendary',
-    desc: 'Figur Sandy Cheeks dengan hiasan bunga pink di kepala yang duduk santai di sofa oranye sambil bermain ukulele.',
-  },
-  {
-    id: 'patrick_hammer',
-    name: 'Patrick Hammer Plank Figure',
-    category: 'Cute & Cartoon',
-    series: 'Bikini Bottom #23',
-    rarity: 'Epic',
-    desc: 'Figur Patrick Star duduk dengan papan kayu terpaku di dahi sambil memegang palu pertukangan.',
-  },
-]
+export { FIGURE_CATEGORIES, COLLECTIBLE_FIGURES }
 
 export const SPECIAL_THEMES = [
   {
@@ -965,9 +1445,29 @@ function normalizeAccountCollections(stats, email = '') {
     stats.premiumPlan = 'free'
     changed = true
   }
-  const computedPremium = Boolean(stats.premiumPlan && stats.premiumPlan !== 'free')
-  if (stats.isPremium !== computedPremium) {
-    stats.isPremium = computedPremium
+  const isValidPaidPlan = stats.premiumPlan === 'monthly' || stats.premiumPlan === 'semester'
+  const isNotExpired =
+    !stats.premiumExpiresAt ||
+    (!Number.isNaN(Date.parse(stats.premiumExpiresAt)) &&
+      Date.now() <= Date.parse(stats.premiumExpiresAt))
+  const authoritativePremium = Boolean(
+    stats.premiumAuthoritative === true &&
+      stats.isPremium === true &&
+      isValidPaidPlan &&
+      isNotExpired
+  )
+  const expectedPlan = authoritativePremium ? stats.premiumPlan : 'free'
+  if (stats.isPremium !== authoritativePremium || stats.premiumPlan !== expectedPlan) {
+    stats.isPremium = authoritativePremium
+    stats.premiumPlan = expectedPlan
+    if (!authoritativePremium) {
+      stats.premiumActivatedAt = null
+      stats.premiumExpiresAt = null
+      stats.premiumPaymentMethod = null
+      stats.premiumInvoice = null
+      stats.premiumPayerInfo = null
+      stats.lastPremiumBonusTickets = 0
+    }
     changed = true
   }
 
@@ -1161,12 +1661,15 @@ export function getUserStats(email) {
   return saved
 }
 
-export function saveUserStats(email, stats) {
+export function saveUserStats(email, stats, options = {}) {
   if (!email) return
+  const { skipServerSync = false } = options
   stats.badges = evaluateBadges(stats)
   const key = getStatsKey(email)
   writeStorage(key, stats)
-  syncAccountToServer(email)
+  if (!skipServerSync) {
+    syncAccountToServer(email)
+  }
 }
 
 export function addXp(email, amount) {
@@ -1227,62 +1730,136 @@ export function unlockBadge(email, badgeId) {
 }
 
 // ============================================================================
-// SISTEM DETEKSI STREAK HARIAN BEDA HARI & PENGINGAT OTOMATIS
+// SISTEM DETEKSI STREAK HARIAN KONSISTEN ZONA WAKTU ASIA/MAKASSAR (WITA, UTC+8)
 // ============================================================================
-export function getLocalDateKey(date = new Date()) {
-  const y = date.getFullYear()
-  const m = String(date.getMonth() + 1).padStart(2, '0')
-  const d = String(date.getDate()).padStart(2, '0')
-  return `${y}-${m}-${d}`
+export const STREAK_TIMEZONE = 'Asia/Makassar'
+
+export function getMakassarDateKey(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date)
+  const validDate = Number.isNaN(d.getTime()) ? new Date() : d
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: STREAK_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(validDate)
+  const y = parts.find((p) => p.type === 'year')?.value
+  const m = parts.find((p) => p.type === 'month')?.value
+  const day = parts.find((p) => p.type === 'day')?.value
+  return `${y}-${m}-${day}`
 }
 
-export function checkAndUpdateDailyStreak(email) {
+export function getLocalDateKey(date = new Date()) {
+  return getMakassarDateKey(date)
+}
+
+export function parseDateKeyToUtcMs(dateKey) {
+  if (typeof dateKey !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return null
+  const [y, m, d] = dateKey.split('-').map(Number)
+  const utcMs = Date.UTC(y, m - 1, d)
+  const check = new Date(utcMs)
+  if (
+    check.getUTCFullYear() !== y ||
+    check.getUTCMonth() !== m - 1 ||
+    check.getUTCDate() !== d
+  ) {
+    return null
+  }
+  return utcMs
+}
+
+export function diffCalendarDays(fromKey, toKey) {
+  const fromMs = parseDateKeyToUtcMs(fromKey)
+  const toMs = parseDateKeyToUtcMs(toKey)
+  if (fromMs === null || toMs === null) return null
+  return Math.round((toMs - fromMs) / 86400000)
+}
+
+export function checkAndUpdateDailyStreak(email, options = {}) {
+  const { skipServerSync = false } = options
   if (!email) {
     return {
       streak: 0,
       increasedToday: false,
       startedToday: false,
+      timezone: STREAK_TIMEZONE,
       title: 'Mulai Streak Belajarmu!',
       message: 'Login setiap hari untuk menambah streak harianmu.',
     }
   }
 
-  const today = getLocalDateKey()
+  const today = getMakassarDateKey()
   const key = getStatsKey(email)
   let stats = readStorage(key, null)
   if (!stats) {
     stats = initNewUserStats(email)
   }
 
-  // Kasus 1: Akun sudah pernah punya streak (>= 1) dari hari sebelumnya (belum ada lastLoginDate atau lastLoginDate !== today)
-  if (
-    (stats.streak >= 1 && !stats.lastLoginDate && !isDemoAccount(email)) ||
-    (stats.lastLoginDate && stats.lastLoginDate !== today)
-  ) {
-    const prevStreak = Number(stats.streak) || 1
+  // Akun demo yang pertama kali diinisialisasi hari ini
+  if (isDemoAccount(email) && !stats.lastLoginDate) {
+    stats.lastLoginDate = today
+    stats.streakTimezone = STREAK_TIMEZONE
+    saveUserStats(email, stats, { skipServerSync })
+  }
+
+  // Kasus 1: Belum pernah tercatat tanggal login sebelumnya
+  if (!stats.lastLoginDate) {
+    const initialStreak = Math.max(1, Math.floor(Number(stats.streak) || 1))
+    stats.streak = initialStreak
+    stats.previousStreak = Math.max(0, initialStreak - 1)
+    stats.lastLoginDate = today
+    stats.streakStartedDate = today
+    stats.streakIncreasedDate = null
+    stats.streakResetDate = null
+    stats.loginDates = [today]
+    stats.streakTimezone = STREAK_TIMEZONE
+    saveUserStats(email, stats, { skipServerSync })
+
+    return {
+      streak: initialStreak,
+      previousStreak: stats.previousStreak,
+      increasedToday: false,
+      startedToday: true,
+      lastLoginDate: today,
+      timezone: STREAK_TIMEZONE,
+      title: `🔥 Streak Hari ke-${initialStreak} Dimulai!`,
+      message:
+        'Streak hari pertamamu sudah tercatat sesuai waktu WITA (Asia/Makassar)! Login kembali besok di hari berikutnya agar streak bertambah +1 Hari.',
+    }
+  }
+
+  const dayDiff = diffCalendarDays(stats.lastLoginDate, today)
+
+  // Kasus 2: Login di hari berikutnya secara berturut-turut (diff === 1 di Asia/Makassar)
+  if (dayDiff === 1) {
+    const prevStreak = Math.max(1, Math.floor(Number(stats.streak) || 1))
     stats.streak = prevStreak + 1
     stats.previousStreak = prevStreak
     stats.lastLoginDate = today
     stats.streakIncreasedDate = today
+    stats.streakTimezone = STREAK_TIMEZONE
     stats.activityMonth = (stats.activityMonth || 0) + 1
 
     if (!Array.isArray(stats.loginDates)) stats.loginDates = []
     if (!stats.loginDates.includes(today)) stats.loginDates.push(today)
 
-    saveUserStats(email, stats)
+    saveUserStats(email, stats, { skipServerSync })
 
-    const timeStr = new Date().toLocaleTimeString('id-ID', {
-      hour: '2-digit',
-      minute: '2-digit',
-    })
-    addHistoryItem(email, {
-      type: 'badge',
-      title: `🔥 Streak Bertambah: Hari ke-${stats.streak}!`,
-      subtitle: `Login di hari berbeda (${prevStreak} -> ${stats.streak} hari) | ${timeStr}`,
-      badgeText: `${stats.streak} Hari`,
-      badgeClass: 'bg-[#EAF5FD] text-[#2D6BE4]',
-      hasAction: false,
-    })
+    if (!skipServerSync) {
+      const timeStr = new Date().toLocaleTimeString('id-ID', {
+        timeZone: STREAK_TIMEZONE,
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+      addHistoryItem(email, {
+        type: 'badge',
+        title: `🔥 Streak Bertambah: Hari ke-${stats.streak}!`,
+        subtitle: `Login berurutan (${prevStreak} -> ${stats.streak} hari) | ${timeStr} WITA`,
+        badgeText: `${stats.streak} Hari`,
+        badgeClass: 'bg-[#EAF5FD] text-[#2D6BE4]',
+        hasAction: false,
+      })
+    }
 
     return {
       streak: stats.streak,
@@ -1290,66 +1867,74 @@ export function checkAndUpdateDailyStreak(email) {
       increasedToday: true,
       startedToday: false,
       lastLoginDate: today,
+      timezone: STREAK_TIMEZONE,
       title: `🔥 Streak Bertambah Jadi ${stats.streak} Hari!`,
-      message: `Selamat! Karena kamu login kembali di hari yang baru, streak belajarmu bertambah +1 (dari ${prevStreak} hari menjadi ${stats.streak} hari). Pertahankan login besok agar naik ke hari ke-${stats.streak + 1}!`,
+      message: `Selamat! Karena kamu login kembali di hari berikutnya, streak belajarmu bertambah +1 (dari ${prevStreak} hari menjadi ${stats.streak} hari). Pertahankan login besok agar naik ke hari ke-${stats.streak + 1}!`,
     }
   }
 
-  // Kasus 2: Akun baru login hari pertama (streak masih 0 dan belum tercatat hari ini)
-  if ((stats.streak || 0) === 0 && !stats.lastLoginDate) {
+  // Kasus 3: Terlewat 1 hari penuh atau lebih (diff > 1 di Asia/Makassar) -> Reset ke 1 Hari
+  if (dayDiff !== null && dayDiff > 1) {
+    const prevStreak = Math.max(1, Math.floor(Number(stats.streak) || 1))
     stats.streak = 1
-    stats.previousStreak = 0
+    stats.previousStreak = prevStreak
     stats.lastLoginDate = today
     stats.streakStartedDate = today
-    stats.loginDates = [today]
-    saveUserStats(email, stats)
+    stats.streakIncreasedDate = null
+    stats.streakResetDate = today
+    stats.streakTimezone = STREAK_TIMEZONE
+
+    if (!Array.isArray(stats.loginDates)) stats.loginDates = []
+    if (!stats.loginDates.includes(today)) stats.loginDates.push(today)
+
+    saveUserStats(email, stats, { skipServerSync })
 
     return {
       streak: 1,
-      previousStreak: 0,
+      previousStreak: prevStreak,
       increasedToday: false,
       startedToday: true,
+      resetToday: true,
       lastLoginDate: today,
-      title: '🔥 Streak Hari ke-1 Dimulai!',
-      message:
-        'Streak hari pertamamu (1 Hari) sudah aktif! Login kembali besok di hari yang berbeda agar streak-mu bertambah menjadi 2 Hari.',
+      timezone: STREAK_TIMEZONE,
+      title: '🔥 Streak Baru Hari ke-1 Dimulai!',
+      message: `Streak sebelumnya (${prevStreak} hari) terputus karena melewatkan hari login. Hari ini streak barumu dimulai kembali dari 1 Hari!`,
     }
   }
 
-  // Kasus 3: Akun demo yang pertama kali dicek hari ini
-  if (isDemoAccount(email) && !stats.lastLoginDate) {
+  // Kasus 4: Tanggal tidak valid / di masa depan (diff < 0) -> kunci ke hari ini tanpa menambah streak
+  if (dayDiff === null || dayDiff < 0) {
+    stats.streak = Math.max(1, Math.floor(Number(stats.streak) || 1))
     stats.lastLoginDate = today
-    saveUserStats(email, stats)
+    stats.streakIncreasedDate = null
+    stats.streakTimezone = STREAK_TIMEZONE
+    saveUserStats(email, stats, { skipServerSync })
   }
 
-  // Kasus 4: Sudah tercatat untuk hari ini
+  // Kasus 5: Sudah tercatat untuk hari ini (diff === 0)
   const wasIncreasedToday = stats.streakIncreasedDate === today
-  const wasStartedToday = stats.streakStartedDate === today
+  const wasStartedToday = stats.streakStartedDate === today && !wasIncreasedToday
+  const wasResetToday = stats.streakResetDate === today
 
   return {
     streak: stats.streak || 1,
     previousStreak: stats.previousStreak ?? Math.max(0, (stats.streak || 1) - 1),
     increasedToday: wasIncreasedToday,
     startedToday: wasStartedToday,
+    resetToday: wasResetToday,
     lastLoginDate: stats.lastLoginDate || today,
+    timezone: STREAK_TIMEZONE,
     title: wasIncreasedToday
       ? `🔥 Streak Hari ke-${stats.streak} Tercatat!`
-      : `🔥 Streak Aktif: ${stats.streak || 1} Hari`,
+      : wasResetToday && (stats.previousStreak || 0) > 1
+        ? '🔥 Streak Baru Hari ke-1 Dimulai!'
+        : `🔥 Streak Aktif: ${stats.streak || 1} Hari`,
     message: wasIncreasedToday
-      ? `Kamu sudah login di hari yang berbeda dan streak-mu naik menjadi ${stats.streak} hari! Jangan lupa login lagi besok untuk mencapai ${stats.streak + 1} hari.`
-      : `Streak hari ini (${stats.streak || 1} hari) sudah tercatat. Login lagi besok di hari berikutnya untuk menambah +1 hari streak!`,
+      ? `Kamu sudah login di hari berikutnya dan streak-mu naik menjadi ${stats.streak} hari! Jangan lupa login lagi besok untuk mencapai ${stats.streak + 1} hari.`
+      : wasResetToday && (stats.previousStreak || 0) > 1
+        ? `Streak sebelumnya (${stats.previousStreak} hari) terputus karena melewatkan hari login. Hari ini streak barumu dimulai kembali dari 1 Hari!`
+        : `Streak hari ini (${stats.streak || 1} hari) sudah tercatat. Login lagi besok di hari berikutnya untuk menambah +1 hari streak!`,
   }
-}
-
-export function simulateNextDayStreak(email) {
-  if (!email) return null
-  const key = getStatsKey(email)
-  const stats = readStorage(key, null) || initNewUserStats(email)
-  const yesterday = new Date()
-  yesterday.setDate(yesterday.getDate() - 1)
-  stats.lastLoginDate = getLocalDateKey(yesterday)
-  writeStorage(key, stats)
-  return checkAndUpdateDailyStreak(email)
 }
 
 // ============================================================================
@@ -1388,41 +1973,84 @@ export function getRankTier(xp = 0) {
 
 export function getLeaderboard(currentUserEmail = '') {
   const normalizedCurrent = (currentUserEmail || '').trim().toLowerCase()
-  const registeredUsers = getAllUsers()
+  const currentUserObj = getCurrentUser()
+  const serverCache = readStorage('equestLeaderboardCache', [])
   const entriesMap = new Map()
 
-  // 1. Masukkan akun nyata yang terdaftar di aplikasi beserta statistik aslinya (tanpa akun dummy komunitas!)
-  registeredUsers.forEach((u) => {
-    const email = (u.email || '').trim().toLowerCase()
-    if (!email) return
-    // Jangan tampilkan akun seed demo saat pengguna menggunakan akun nyata
-    if (isDemoAccount(email) && !isDemoAccount(normalizedCurrent)) return
-    const st = getUserStats(email)
-    entriesMap.set(email, {
-      name: u.name || email.split('@')[0],
-      email,
-      xp: Number(st.xp) || 0,
-      streak: Number(st.streak) || 0,
-      soalSelesai: Number(st.soalSelesai) || 0,
-      isCurrentUser: email === normalizedCurrent,
-    })
-  })
+  if (Array.isArray(serverCache) && serverCache.length > 0) {
+    serverCache.forEach((item) => {
+      if (!item || !item.id) return
+      const isMe =
+        (currentUserObj?.id && String(item.id) === String(currentUserObj.id)) ||
+        Boolean(item.isCurrentUser)
+      let xp = Number(item.xp) || 0
+      let streak = Number(item.streak) || 0
+      let soalSelesai = Number(item.soalSelesai) || 0
+      let name = item.name
+      let avatar = resolveAvatarId(item.avatar)
 
-  // 2. Pastikan pengguna yang sedang login selalu masuk dengan data terbarunya
-  if (normalizedCurrent && !entriesMap.has(normalizedCurrent)) {
-    const currentObj = getCurrentUser()
-    const st = getUserStats(normalizedCurrent)
-    entriesMap.set(normalizedCurrent, {
-      name: currentObj?.name || normalizedCurrent.split('@')[0],
-      email: normalizedCurrent,
-      xp: Number(st.xp) || 0,
-      streak: Number(st.streak) || 0,
-      soalSelesai: Number(st.soalSelesai) || 0,
-      isCurrentUser: true,
+      if (isMe && normalizedCurrent) {
+        const localSt = getUserStats(normalizedCurrent)
+        xp = Math.max(xp, Number(localSt.xp) || 0)
+        streak = Math.max(streak, Number(localSt.streak) || 0)
+        soalSelesai = Math.max(soalSelesai, Number(localSt.soalSelesai) || 0)
+        if (currentUserObj?.name) {
+          name = currentUserObj.name
+        }
+        if (currentUserObj?.avatar) {
+          avatar = resolveAvatarId(currentUserObj.avatar)
+        }
+      }
+
+      entriesMap.set(String(item.id), {
+        id: item.id,
+        name,
+        avatar,
+        picture: null,
+        xp,
+        streak,
+        soalSelesai,
+        isCurrentUser: isMe,
+      })
+    })
+  } else {
+    const registeredUsers = getAllUsers()
+    registeredUsers.forEach((u) => {
+      const email = (u.email || '').trim().toLowerCase()
+      if (!email) return
+      if (isDemoAccount(email) && !isDemoAccount(normalizedCurrent)) return
+      const st = getUserStats(email)
+      entriesMap.set(String(u.id || email), {
+        id: u.id,
+        name: u.name || email.split('@')[0],
+        avatar: resolveAvatarId(u.avatar),
+        picture: null,
+        xp: Number(st.xp) || 0,
+        streak: Number(st.streak) || 0,
+        soalSelesai: Number(st.soalSelesai) || 0,
+        isCurrentUser: email === normalizedCurrent,
+      })
     })
   }
 
-  // 3. Urutkan berdasarkan XP tertinggi -> Soal Selesai -> Hari Streak
+  // Pastikan pengguna yang sedang login selalu tampil pada daftar dengan data terbarunya
+  if (normalizedCurrent) {
+    const existingMe = Array.from(entriesMap.values()).find((e) => e.isCurrentUser)
+    if (!existingMe) {
+      const st = getUserStats(normalizedCurrent)
+      entriesMap.set(String(currentUserObj?.id || normalizedCurrent), {
+        id: currentUserObj?.id || normalizedCurrent,
+        name: currentUserObj?.name || normalizedCurrent.split('@')[0],
+        avatar: resolveAvatarId(currentUserObj?.avatar),
+        picture: null,
+        xp: Number(st.xp) || 0,
+        streak: Number(st.streak) || 0,
+        soalSelesai: Number(st.soalSelesai) || 0,
+        isCurrentUser: true,
+      })
+    }
+  }
+
   const sorted = Array.from(entriesMap.values()).sort((a, b) => {
     if (b.xp !== a.xp) return b.xp - a.xp
     if (b.soalSelesai !== a.soalSelesai) return b.soalSelesai - a.soalSelesai
@@ -1438,6 +2066,192 @@ export function getLeaderboard(currentUserEmail = '') {
       tierClass: tier.badgeClass,
     }
   })
+}
+
+export async function fetchLeaderboardFromServer() {
+  try {
+    const resp = await fetch(`${API_BASE_URL}/api/leaderboard`, {
+      method: 'GET',
+      headers: {
+        ...getAuthHeaders(),
+      },
+    })
+    if (!resp.ok) return null
+    const data = await resp.json()
+    if (data?.success && Array.isArray(data.leaderboard)) {
+      writeStorage('equestLeaderboardCache', data.leaderboard)
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('equest-leaderboard-updated'))
+      }
+      return data.leaderboard
+    }
+    return null
+  } catch (_) {
+    return null
+  }
+}
+
+export async function fetchUserProfile(userId) {
+  const targetId = String(userId || '').trim()
+  if (!targetId) {
+    return { success: false, message: 'ID pengguna tidak valid.' }
+  }
+  try {
+    const resp = await fetch(`${API_BASE_URL}/api/users/profile/${encodeURIComponent(targetId)}`, {
+      method: 'GET',
+      headers: {
+        ...getAuthHeaders(),
+      },
+    })
+    const data = await resp.json()
+    if (!resp.ok || !data?.success) {
+      return {
+        success: false,
+        message: data?.message || 'Profil pengguna tidak ditemukan.',
+      }
+    }
+    return {
+      success: true,
+      isOwnProfile: Boolean(data.isOwnProfile),
+      profile: data.profile,
+    }
+  } catch (_) {
+    return {
+      success: false,
+      message: 'Tidak dapat terhubung ke server untuk memuat profil pengguna.',
+    }
+  }
+}
+
+export async function updateUserProfile({ name, avatar } = {}) {
+  const payload = {}
+
+  if (name !== undefined) {
+    const cleanName = String(name || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+
+    if (cleanName.length < 2) {
+      return { success: false, message: 'Nama pengguna minimal 2 karakter.' }
+    }
+    if (cleanName.length > 40) {
+      return { success: false, message: 'Nama pengguna maksimal 40 karakter.' }
+    }
+    if (!/^[a-zA-Z0-9 .,_'()-]+$/.test(cleanName)) {
+      return {
+        success: false,
+        message: "Nama pengguna hanya boleh berisi huruf, angka, spasi, dan karakter (. , _ ' -).",
+      }
+    }
+    payload.name = cleanName
+  }
+
+  if (avatar !== undefined) {
+    if (!isValidAvatarId(avatar)) {
+      return {
+        success: false,
+        message: 'Pilihan avatar tidak valid. Silakan pilih avatar bawaan EQuest.',
+      }
+    }
+    payload.avatar = avatar
+  }
+
+  if (Object.keys(payload).length === 0) {
+    return {
+      success: false,
+      message: 'Tidak ada perubahan profil yang dikirimkan.',
+    }
+  }
+
+  const token = getAuthToken()
+  if (!token) {
+    return {
+      success: false,
+      message: 'Sesi autentikasi tidak ditemukan. Silakan masuk kembali.',
+    }
+  }
+
+  try {
+    const resp = await fetch(`${API_BASE_URL}/api/auth/profile`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        ...getAuthHeaders(),
+      },
+      body: JSON.stringify(payload),
+    })
+
+    if (resp.status === 401) {
+      logoutUser()
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('equest-auth-expired', { detail: 'expired' }))
+      }
+      return {
+        success: false,
+        message: 'Sesi login telah berakhir. Silakan masuk kembali.',
+      }
+    }
+
+    const data = await resp.json()
+    if (!resp.ok || !data?.success || !data?.user) {
+      return {
+        success: false,
+        code: data?.code,
+        message: data?.message || 'Gagal memperbarui profil pengguna.',
+      }
+    }
+
+    if (data.token) {
+      setAuthToken(data.token)
+    }
+    const cleanUser = sanitizeLocalUserRecord(data.user)
+    writeStorage('equestUser', cleanUser)
+
+    // Sinkronkan cache pengguna lokal tanpa menyimpan kredensial sensitif
+    const users = readStorage('equestUsers', [])
+    const idx = users.findIndex((u) => u.email?.trim().toLowerCase() === cleanUser.email)
+    if (idx >= 0) {
+      users[idx] = {
+        ...users[idx],
+        name: cleanUser.name,
+        avatar: cleanUser.avatar,
+        picture: null,
+      }
+      writeStorage('equestUsers', users)
+    }
+
+    const boardCache = readStorage('equestLeaderboardCache', [])
+    if (Array.isArray(boardCache) && boardCache.length > 0) {
+      const updatedBoard = boardCache.map((row) =>
+        String(row.id) === String(cleanUser.id)
+          ? { ...row, name: cleanUser.name, avatar: cleanUser.avatar, picture: null }
+          : row
+      )
+      writeStorage('equestLeaderboardCache', updatedBoard)
+    }
+
+    await fetchLeaderboardFromServer()
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('equest-stats-updated'))
+      window.dispatchEvent(new Event('equest-leaderboard-updated'))
+    }
+
+    return {
+      success: true,
+      message: data.message || 'Profil berhasil diperbarui!',
+      user: cleanUser,
+    }
+  } catch (_) {
+    return {
+      success: false,
+      message: 'Tidak dapat terhubung ke server untuk menyimpan perubahan profil.',
+    }
+  }
+}
+
+export async function updateUserProfileName(newName) {
+  return updateUserProfile({ name: newName })
 }
 
 export const PREMIUM_PLANS = {
@@ -1459,79 +2273,273 @@ export const PREMIUM_PLANS = {
   },
 }
 
-export function activatePremiumPlan(
-  email,
-  planId,
-  paymentMethod = 'GoPay',
-  paymentDetails = {}
-) {
-  if (!email) {
-    return { success: false, message: 'Silakan masuk terlebih dahulu untuk mengaktifkan Premium.' }
+function applyAuthoritativePaymentStatsFromServer(email, serverStats, serverHistory = null) {
+  if (!email || !serverStats || typeof serverStats !== 'object') return null
+  const normalized = email.trim().toLowerCase()
+  const statsKey = getStatsKey(normalized)
+  const localStats = readStorage(statsKey, null) || initNewUserStats(normalized)
+
+  // Pertahankan koleksi figure, tema aktif, dan progres latihan lokal sambil menerapkan saldo tiket, XP, & status Premium otoritatif dari server
+  const merged = mergeStatsSafely(localStats, serverStats, normalized)
+  merged.tickets = Math.max(0, Math.floor(Number(serverStats.tickets ?? merged.tickets) || 0))
+  merged.xp = Math.max(0, Math.floor(Number(serverStats.xp ?? merged.xp) || 0))
+  merged.xpMonth = Math.max(0, Math.floor(Number(serverStats.xpMonth ?? merged.xpMonth) || 0))
+  merged.activityMonth = Math.max(
+    0,
+    Math.floor(Number(serverStats.activityMonth ?? merged.activityMonth) || 0)
+  )
+  merged.isPremium = Boolean(serverStats.isPremium)
+  merged.premiumPlan = serverStats.isPremium ? serverStats.premiumPlan : 'free'
+  merged.premiumActivatedAt = serverStats.isPremium ? serverStats.premiumActivatedAt || null : null
+  merged.premiumExpiresAt = serverStats.isPremium ? serverStats.premiumExpiresAt || null : null
+  merged.premiumPaymentMethod = serverStats.isPremium
+    ? serverStats.premiumPaymentMethod || null
+    : null
+  merged.premiumInvoice = serverStats.isPremium ? serverStats.premiumInvoice || null : null
+  merged.premiumPayerInfo = serverStats.isPremium ? serverStats.premiumPayerInfo || null : null
+  merged.lastPremiumBonusTickets = serverStats.isPremium
+    ? Math.max(0, Math.floor(Number(serverStats.lastPremiumBonusTickets) || 0))
+    : 0
+  merged.premiumAuthoritative = true
+  merged.badges = evaluateBadges(merged)
+
+  writeStorage(statsKey, merged)
+
+  if (Array.isArray(serverHistory)) {
+    writeStorage(getHistoryKey(normalized), serverHistory)
   }
-  const planMeta = PREMIUM_PLANS[planId]
-  if (!planMeta) {
-    return { success: false, message: 'Paket Premium tidak ditemukan.' }
+
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('equest-stats-updated'))
   }
+  return merged
+}
 
-  const stats = getUserStats(email)
-  stats.premiumPlan = planId
-  stats.isPremium = true
-  stats.premiumActivatedAt = new Date().toLocaleDateString('id-ID')
-  stats.premiumPaymentMethod = paymentMethod
-  stats.lastPremiumBonusTickets = planMeta.bonusTickets
-  stats.premiumInvoice = paymentDetails.invoiceId || null
-  stats.premiumPayerInfo = paymentDetails.payerInfo || null
-  stats.tickets = (stats.tickets || 0) + planMeta.bonusTickets
-  stats.xp = (stats.xp || 0) + planMeta.bonusXp
-  stats.xpMonth = (stats.xpMonth || 0) + planMeta.bonusXp
-  stats.activityMonth = (stats.activityMonth || 0) + 1
-
-  saveUserStats(email, stats)
-
-  const invoiceInfo = paymentDetails.invoiceId ? ` (${paymentDetails.invoiceId})` : ''
-  addHistoryItem(email, {
-    type: 'badge',
-    title: `Aktivasi ${planMeta.name}`,
-    subtitle: `Metode: ${paymentMethod}${invoiceInfo} | Bonus +${planMeta.bonusTickets} Tiket Blind Box & +${planMeta.bonusXp} XP`,
-    badgeText: `+${planMeta.bonusTickets} Tiket`,
-    badgeClass: 'bg-purple-100 text-purple-700',
-    hasAction: false,
-  })
-
-  return {
-    success: true,
-    planId,
-    planName: planMeta.name,
-    bonusTickets: planMeta.bonusTickets,
-    bonusXp: planMeta.bonusXp,
-    totalTickets: stats.tickets,
-    totalXp: stats.xp,
-    paymentMethod,
-    invoiceId: stats.premiumInvoice,
-    payerInfo: stats.premiumPayerInfo,
+export async function fetchPaymentStatusBackend() {
+  const user = getCurrentUser()
+  const token = getAuthToken()
+  if (!user?.email || !token) {
+    return { success: false, authenticated: false }
+  }
+  try {
+    const resp = await fetch(`${API_BASE_URL}/api/payment/status`, {
+      method: 'GET',
+      headers: {
+        ...getAuthHeaders(),
+      },
+    })
+    if (resp.status === 401) {
+      logoutUser()
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('equest-auth-expired', { detail: 'expired' }))
+      }
+      return { success: false, code: 'UNAUTHORIZED' }
+    }
+    const data = await resp.json()
+    if (resp.ok && data?.success) {
+      if (data.premium) {
+        applyAuthoritativePremiumFromServer(user.email, data.premium)
+      }
+      if (data.stats) {
+        applyAuthoritativePaymentStatsFromServer(user.email, data.stats, null)
+      }
+      return data
+    }
+    return { success: false, message: data?.message || 'Gagal memuat status pembayaran.' }
+  } catch (_) {
+    return { success: false, offline: true }
   }
 }
 
-export function cancelPremiumPlan(email) {
-  if (!email) {
-    return { success: false, message: 'Akun tidak ditemukan.' }
+export async function createMidtransTransactionBackend({
+  itemId,
+  itemType = 'plan',
+  paymentChannel = 'Midtrans Snap',
+  useDevSimulator = false,
+} = {}) {
+  const user = getCurrentUser()
+  const token = getAuthToken()
+  if (!user?.email || !token) {
+    return {
+      success: false,
+      code: 'AUTH_REQUIRED',
+      message: 'Silakan masuk ke akun EQuest terlebih dahulu sebelum melanjutkan pembayaran.',
+    }
   }
-  const stats = getUserStats(email)
-  const deductedTickets = Number(stats.lastPremiumBonusTickets) || 0
-  stats.tickets = Math.max(0, (stats.tickets || 0) - deductedTickets)
-  stats.premiumPlan = 'free'
-  stats.isPremium = false
-  stats.premiumActivatedAt = null
-  stats.premiumPaymentMethod = null
-  stats.lastPremiumBonusTickets = 0
-  stats.premiumInvoice = null
-  stats.premiumPayerInfo = null
 
-  saveUserStats(email, stats)
+  try {
+    const resp = await fetch(`${API_BASE_URL}/api/payment/midtrans-token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...getAuthHeaders(),
+      },
+      body: JSON.stringify({
+        itemId,
+        planId: itemId,
+        itemType,
+        paymentChannel,
+        useDevSimulator: Boolean(useDevSimulator),
+      }),
+    })
 
+    if (resp.status === 401) {
+      logoutUser()
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('equest-auth-expired', { detail: 'expired' }))
+      }
+      return {
+        success: false,
+        code: 'AUTH_EXPIRED',
+        message: 'Sesi login telah berakhir. Silakan masuk kembali.',
+      }
+    }
+
+    const data = await resp.json()
+    if (!resp.ok || !data?.success) {
+      return {
+        success: false,
+        code: data?.code || 'CREATE_PAYMENT_FAILED',
+        message: data?.message || 'Gagal membuat sesi pembayaran di server.',
+      }
+    }
+    return data
+  } catch (_) {
+    return {
+      success: false,
+      code: 'NETWORK_ERROR',
+      message: 'Tidak dapat menghubungi server pembayaran EQuest. Pastikan server backend aktif.',
+    }
+  }
+}
+
+export async function verifyPaymentStatusBackend(orderId) {
+  const user = getCurrentUser()
+  const token = getAuthToken()
+  if (!user?.email || !token) {
+    return {
+      success: false,
+      code: 'AUTH_REQUIRED',
+      message: 'Sesi login tidak ditemukan.',
+    }
+  }
+
+  try {
+    const resp = await fetch(`${API_BASE_URL}/api/payment/verify-status`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...getAuthHeaders(),
+      },
+      body: JSON.stringify({ orderId }),
+    })
+
+    const data = await resp.json()
+    if (data?.paymentState === 'paid' && data?.stats) {
+      applyAuthoritativePaymentStatsFromServer(user.email, data.stats, data.history || null)
+    }
+    return data
+  } catch (_) {
+    return {
+      success: false,
+      paymentState: 'unverified',
+      code: 'NETWORK_ERROR',
+      message: 'Tidak dapat terhubung ke server untuk memverifikasi status pembayaran.',
+    }
+  }
+}
+
+export async function completeDevSimulatorPaymentBackend({
+  orderId,
+  paymentMethod,
+  payerInfo,
+  simulatedStatus = 'settlement',
+} = {}) {
+  const user = getCurrentUser()
+  const token = getAuthToken()
+  if (!user?.email || !token) {
+    return {
+      success: false,
+      code: 'AUTH_REQUIRED',
+      message: 'Silakan masuk terlebih dahulu.',
+    }
+  }
+
+  try {
+    const resp = await fetch(`${API_BASE_URL}/api/payment/dev-simulate-complete`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...getAuthHeaders(),
+      },
+      body: JSON.stringify({
+        orderId,
+        paymentMethod,
+        payerInfo,
+        simulatedStatus,
+      }),
+    })
+    const data = await resp.json()
+    if (resp.ok && data?.paymentState === 'paid' && data?.stats) {
+      applyAuthoritativePaymentStatsFromServer(user.email, data.stats, data.history || null)
+    }
+    return data
+  } catch (_) {
+    return {
+      success: false,
+      code: 'NETWORK_ERROR',
+      message: 'Tidak dapat menghubungi server untuk memverifikasi simulator development.',
+    }
+  }
+}
+
+export async function resetPremiumDevBackend() {
+  const user = getCurrentUser()
+  const token = getAuthToken()
+  if (!user?.email || !token) {
+    return {
+      success: false,
+      code: 'AUTH_REQUIRED',
+      message: 'Silakan masuk terlebih dahulu.',
+    }
+  }
+
+  try {
+    const resp = await fetch(`${API_BASE_URL}/api/payment/dev-reset-premium`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...getAuthHeaders(),
+      },
+    })
+    const data = await resp.json()
+    if (resp.ok && data?.success && data?.stats) {
+      applyAuthoritativePaymentStatsFromServer(user.email, data.stats, null)
+    }
+    return data
+  } catch (_) {
+    return {
+      success: false,
+      code: 'NETWORK_ERROR',
+      message: 'Tidak dapat menghubungi server untuk mereset status Premium.',
+    }
+  }
+}
+
+// Fungsi mutasi langsung di sisi klien dinonaktifkan demi mencegah manipulasi status Premium & tiket lewat console/localStorage
+export function activatePremiumPlan() {
   return {
-    success: true,
-    tickets: stats.tickets,
+    success: false,
+    code: 'CLIENT_MUTATION_BLOCKED',
+    message: 'Aktivasi paket Premium wajib melalui verifikasi pembayaran Midtrans di server.',
+  }
+}
+
+export function cancelPremiumPlan() {
+  return {
+    success: false,
+    code: 'CLIENT_MUTATION_BLOCKED',
+    message: 'Reset status Premium hanya dapat dijalankan melalui endpoint server mode development/testing.',
   }
 }
 
@@ -1568,48 +2576,11 @@ export const TICKET_PACKS = [
   },
 ]
 
-export function purchaseTicketPack(
-  email,
-  packId,
-  paymentMethod = 'GoPay',
-  paymentDetails = {}
-) {
-  if (!email) {
-    return { success: false, message: 'Silakan masuk ke akun EQuest terlebih dahulu.' }
-  }
-  const packMeta = TICKET_PACKS.find((p) => p.id === packId)
-  if (!packMeta) {
-    return { success: false, message: 'Paket tiket tidak ditemukan.' }
-  }
-
-  const stats = getUserStats(email)
-  stats.tickets = (stats.tickets || 0) + packMeta.tickets
-  stats.xp = (stats.xp || 0) + packMeta.bonusXp
-  stats.xpMonth = (stats.xpMonth || 0) + packMeta.bonusXp
-  stats.activityMonth = (stats.activityMonth || 0) + 1
-  saveUserStats(email, stats)
-
-  const invoiceInfo = paymentDetails.invoiceId ? ` (${paymentDetails.invoiceId})` : ''
-  addHistoryItem(email, {
-    type: 'ticket',
-    title: `Pembelian ${packMeta.name}`,
-    subtitle: `Metode: ${paymentMethod}${invoiceInfo} | +${packMeta.tickets} Tiket Blind Box & +${packMeta.bonusXp} XP`,
-    badgeText: `+${packMeta.tickets} Tiket`,
-    badgeClass: 'bg-purple-100 text-purple-700',
-    hasAction: false,
-  })
-
+export function purchaseTicketPack() {
   return {
-    success: true,
-    packId: packMeta.id,
-    planName: packMeta.name,
-    bonusTickets: packMeta.tickets,
-    bonusXp: packMeta.bonusXp,
-    totalTickets: stats.tickets,
-    totalXp: stats.xp,
-    paymentMethod,
-    invoiceId: paymentDetails.invoiceId || null,
-    payerInfo: paymentDetails.payerInfo || email,
+    success: false,
+    code: 'CLIENT_MUTATION_BLOCKED',
+    message: 'Pembelian paket tiket tambahan wajib melalui verifikasi pembayaran di server.',
   }
 }
 
@@ -1987,6 +2958,114 @@ export function deleteTask(email, taskId) {
   return filtered
 }
 
+/**
+ * Menghapus satu tugas milik pengguna yang sedang login langsung melalui endpoint MySQL
+ * `DELETE /api/tasks/:taskId` (terlindungi JWT). Jika server/database gagal, data lokal
+ * TIDAK diubah sehingga tidak pernah terjadi penghapusan palsu di tampilan.
+ */
+export async function deleteTaskFromBackend(taskId) {
+  const user = getCurrentUser()
+  const token = getAuthToken()
+  const normalized = user?.email ? user.email.trim().toLowerCase() : ''
+
+  if (!normalized || !token) {
+    return {
+      success: false,
+      status: 401,
+      code: 'UNAUTHORIZED',
+      message: 'Sesi login berakhir. Silakan masuk kembali untuk mengelola tugas.',
+    }
+  }
+
+  try {
+    // Pastikan setiap unggahan tugas yang baru saja disimpan selesai tersinkron ke MySQL terlebih dahulu
+    if (currentAccountSyncPromise) {
+      await currentAccountSyncPromise.catch(() => {})
+    }
+
+    const resp = await fetch(
+      `${API_BASE_URL}/api/tasks/${encodeURIComponent(String(taskId).trim())}`,
+      {
+        method: 'DELETE',
+        headers: {
+          ...getAuthHeaders(),
+        },
+      }
+    )
+
+    if (resp.status === 401) {
+      logoutUser()
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('equest-auth-expired', { detail: 'expired' }))
+      }
+      return {
+        success: false,
+        status: 401,
+        code: 'UNAUTHORIZED',
+        message: 'Sesi login telah berakhir. Silakan login kembali.',
+      }
+    }
+
+    const data = await resp.json().catch(() => null)
+    if (!resp.ok || !data?.success) {
+      return {
+        success: false,
+        status: resp.status,
+        code: data?.code || 'DELETE_FAILED',
+        message:
+          data?.message ||
+          'Gagal menghapus tugas karena gangguan server atau basis data. Data tugasmu tetap aman.',
+      }
+    }
+
+    const updatedTasks = Array.isArray(data.tasks)
+      ? data.tasks
+      : getUserTasks(normalized).filter((t) => String(t.id) !== String(taskId))
+
+    writeStorage(getTaskKey(normalized), updatedTasks)
+
+    // Sinkronkan cache riwayat lokal: putuskan tombol Lihat Hasil untuk tugas yang telah dihapus tanpa menghapus riwayat XP
+    const localHistory = readStorage(getHistoryKey(normalized), null)
+    if (Array.isArray(localHistory)) {
+      const cleanedHistory = localHistory.map((grp) => ({
+        ...grp,
+        items: Array.isArray(grp.items)
+          ? grp.items.map((it) => {
+              if (it && String(it.taskId) === String(taskId)) {
+                const copy = { ...it, hasAction: false }
+                delete copy.taskId
+                return copy
+              }
+              return it
+            })
+          : [],
+      }))
+      writeStorage(getHistoryKey(normalized), cleanedHistory)
+    }
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('equest-tasks-updated'))
+      window.dispatchEvent(new Event('equest-stats-updated'))
+    }
+
+    return {
+      success: true,
+      tasks: updatedTasks,
+      remainingCount: updatedTasks.length,
+      deletedTaskName: data.deletedTaskName || 'Tugas',
+      message: data.message || 'Tugas berhasil dihapus.',
+    }
+  } catch (_) {
+    return {
+      success: false,
+      status: 0,
+      code: 'NETWORK_OR_DB_ERROR',
+      message:
+        'Tidak dapat menghubungi server untuk menghapus tugas. Periksa koneksi dan coba kembali.',
+    }
+  }
+}
+
 // Riwayat Belajar per Pengguna
 export function getHistoryKey(email) {
   const normalized = email ? email.trim().toLowerCase() : 'guest'
@@ -2361,8 +3440,145 @@ const KNOWLEDGE_BASE_QA = [
   },
 ]
 
-// Coba hitung ekspresi matematika jika soal berupa hitungan angka (dengan bahasa sederhana sehari-hari!)
+function formatIndonesianNumber(num, useCurrency = false) {
+  const rounded = Number.isInteger(num) ? num : Number(num.toFixed(2))
+  const formatted = rounded.toLocaleString('id-ID')
+  return useCurrency ? `Rp${formatted}` : formatted
+}
+
+function normalizeIndonesianNumbersInText(str = '') {
+  return String(str || '')
+    .replace(/rp\.?\s*(\d)/gi, '$1')
+    .replace(/\b(\d{1,3})(?:\.(\d{3}))+(?:,\d+)?\b/g, (match) =>
+      match.split(',')[0].replace(/\./g, '')
+    )
+}
+
+// Solver umum Sistem Persamaan Linear Dua Variabel (SPLDV) berbasis aturan Cramer (tanpa hardcode angka/item!)
+function trySolveTwoVariableLinearSystem(rawQuestion = '') {
+  const usesCurrency = /\brp\.?\s*\d/i.test(rawQuestion)
+  const normalized = normalizeIndonesianNumbersInText(rawQuestion)
+
+  // 1. Coba deteksi SPLDV aljabar simbolik: a1*x ± b1*y = c1 dan a2*x ± b2*y = c2
+  const symbolicRe =
+    /([+-]?\s*\d*)\s*([a-z])\s*([+-])\s*(\d*)\s*([a-z])\s*=\s*([+-]?\s*\d+(?:\.\d+)?)/gi
+  const symMatches = [...normalized.matchAll(symbolicRe)]
+  if (symMatches.length >= 2) {
+    const parseCoeff = (raw, sign = '+') => {
+      const cleaned = String(raw || '').replace(/\s+/g, '')
+      const base =
+        cleaned === '' || cleaned === '+'
+          ? 1
+          : cleaned === '-'
+            ? -1
+            : Number(cleaned)
+      return sign === '-' ? -Math.abs(base) : base
+    }
+    const m1 = symMatches[0]
+    const m2 = symMatches[1]
+    const varX = m1[2].toLowerCase()
+    const varY = m1[5].toLowerCase()
+    if (varX !== varY && m2[2].toLowerCase() === varX && m2[5].toLowerCase() === varY) {
+      const a1 = parseCoeff(m1[1], '+')
+      const b1 = parseCoeff(m1[4], m1[3])
+      const c1 = Number(String(m1[6]).replace(/\s+/g, ''))
+      const a2 = parseCoeff(m2[1], '+')
+      const b2 = parseCoeff(m2[4], m2[3])
+      const c2 = Number(String(m2[6]).replace(/\s+/g, ''))
+      const det = a1 * b2 - a2 * b1
+      if (det !== 0 && [a1, b1, c1, a2, b2, c2].every(Number.isFinite)) {
+        const xVal = (c1 * b2 - c2 * b1) / det
+        const yVal = (a1 * c2 - a2 * c1) / det
+        const xStr = formatIndonesianNumber(xVal, false)
+        const yStr = formatIndonesianNumber(yVal, false)
+        return {
+          correctAnswer: `${varX} = ${xStr} dan ${varY} = ${yStr}`,
+          explanation: `Konsep yang Digunakan: Sistem Persamaan Linear Dua Variabel (SPLDV) menggunakan metode eliminasi dan substitusi untuk mencari dua nilai variabel yang belum diketahui.\nLangkah Penyelesaian:\n1. Tuliskan kedua persamaan yang diketahui:\n\\[${a1}${varX} ${b1 >= 0 ? '+' : '-'} ${Math.abs(b1)}${varY} = ${c1}\\]\n\\[${a2}${varX} ${b2 >= 0 ? '+' : '-'} ${Math.abs(b2)}${varY} = ${c2}\\]\n2. Samakan koefisien salah satu variabel untuk mengeliminasi variabel tersebut sehingga diperoleh \\(${varX} = ${xStr}\\).\n3. Substitusikan nilai \\(${varX} = ${xStr}\\) ke persamaan pertama untuk memperoleh \\(${varY} = ${yStr}\\).\nKesimpulan: Nilai yang memenuhi kedua persamaan adalah \\(${varX} = ${xStr}\\) dan \\(${varY} = ${yStr}\\).`,
+          exampleCode: `Contoh kasus mini serupa:\nMisalkan \\(x + y = 10\\) dan \\(x - y = 2\\)\nJumlahkan kedua persamaan: \\(2x = 12 \\Rightarrow x = 6\\), lalu \\(y = 4\\).`,
+          exampleCaption: 'Ilustrasi sederhana eliminasi satu variabel untuk menemukan variabel lainnya.',
+          terms: [
+            { name: 'Eliminasi', desc: 'Menyamakan koefisien salah satu variabel agar variabel tersebut habis dikurangkan atau dijumlahkan.' },
+            { name: 'Substitusi', desc: 'Memasukkan nilai variabel yang sudah ditemukan ke salah satu persamaan awal.' },
+          ],
+          memoryTip: 'Samakan koefisien satu variabel untuk mengeliminasi, lalu substitusikan hasilnya untuk mencari variabel kedua.',
+        }
+      }
+    }
+  }
+
+  // 2. Coba deteksi SPLDV soal cerita umum: "<a1> <objek A> dan <b1> <objek B> adalah/seharga <c1>"
+  const wordEqRe =
+    /(\d+(?:\.\d+)?)\s+([a-zA-Z][a-zA-Z\s]{1,24}?)\s+(?:dan|serta|\+)\s+(\d+(?:\.\d+)?)\s+([a-zA-Z][a-zA-Z\s]{1,24}?)\s+(?:adalah|seharga|senilai|sebesar|berjumlah|totalnya|sama\s+dengan|=)\s*(\d+(?:\.\d+)?)/gi
+  const wordMatches = [...normalized.matchAll(wordEqRe)]
+  if (wordMatches.length >= 2) {
+    const cleanItem = (s) =>
+      String(s || '')
+        .toLowerCase()
+        .replace(/^(?:buah|biji|pak|kotak|lembar|potong|ekor|unit|bungkus)\s+/i, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+
+    const e1 = wordMatches[0]
+    const e2 = wordMatches[1]
+    const itemA = cleanItem(e1[2])
+    const itemB = cleanItem(e1[4])
+    const e2Item1 = cleanItem(e2[2])
+    const e2Item2 = cleanItem(e2[4])
+
+    let a1 = Number(e1[1])
+    let b1 = Number(e1[3])
+    let c1 = Number(e1[5])
+    let a2 = null
+    let b2 = null
+    let c2 = Number(e2[5])
+
+    if (e2Item1 === itemA && e2Item2 === itemB) {
+      a2 = Number(e2[1])
+      b2 = Number(e2[3])
+    } else if (e2Item1 === itemB && e2Item2 === itemA) {
+      a2 = Number(e2[3])
+      b2 = Number(e2[1])
+    }
+
+    if (a2 !== null && b2 !== null) {
+      const det = a1 * b2 - a2 * b1
+      if (det !== 0 && [a1, b1, c1, a2, b2, c2].every(Number.isFinite)) {
+        const valA = (c1 * b2 - c2 * b1) / det
+        const valB = (a1 * c2 - a2 * c1) / det
+        if (Number.isFinite(valA) && Number.isFinite(valB) && valA >= 0 && valB >= 0) {
+          const strA = formatIndonesianNumber(valA, usesCurrency)
+          const strB = formatIndonesianNumber(valB, usesCurrency)
+          const c1Fmt = formatIndonesianNumber(c1, false)
+          const c2Fmt = formatIndonesianNumber(c2, false)
+          const valAFmt = formatIndonesianNumber(valA, false)
+          const valBFmt = formatIndonesianNumber(valB, false)
+          return {
+            correctAnswer: `Harga 1 ${itemA} = ${strA} dan 1 ${itemB} = ${strB}`,
+            explanation: `Konsep yang Digunakan: Soal cerita ini dimodelkan ke dalam Sistem Persamaan Linear Dua Variabel (SPLDV) dan diselesaikan dengan metode eliminasi serta substitusi.\nInformasi yang Diketahui: Misalkan harga 1 ${itemA} adalah \\(x\\) dan harga 1 ${itemB} adalah \\(y\\).\nLangkah Penyelesaian:\n1. Bentuk dua persamaan matematika dari informasi pada soal:\n\\[${a1}x + ${b1}y = ${c1Fmt}\\]\n\\[${a2}x + ${b2}y = ${c2Fmt}\\]\n2. Eliminasi variabel \\(y\\) dengan menyamakan koefisiennya (kalikan persamaan pertama dengan \\(${b2}\\) dan persamaan kedua dengan \\(${b1}\\)), lalu kurangkan sehingga diperoleh \\(x = ${valAFmt}\\).\n3. Substitusikan \\(x = ${valAFmt}\\) ke persamaan pertama: \\(${a1}(${valAFmt}) + ${b1}y = ${c1Fmt}\\), sehingga diperoleh \\(y = ${valBFmt}\\).\nKesimpulan: Jadi, harga satu ${itemA} adalah ${strA} dan harga satu ${itemB} adalah ${strB}.`,
+            exampleCode: `Contoh sederhana serupa:\nJika 1 buku dan 1 pensil seharga Rp8.000 \\((x + y = 8.000)\\), sedangkan 2 buku dan 1 pensil seharga Rp13.000 \\((2x + y = 13.000)\\):\nKurangkan kedua persamaan: \\(x = 5.000\\) dan \\(y = 3.000\\).`,
+            exampleCaption: `Contoh penerapan model SPLDV sederhana untuk mencari harga satuan dua barang.`,
+            terms: [
+              { name: 'Model SPLDV', desc: `Mengubah informasi cerita menjadi dua persamaan linear dengan variabel \\(x\\) (${itemA}) dan \\(y\\) (${itemB}).` },
+              { name: 'Eliminasi & Substitusi', desc: 'Menghilangkan satu variabel terlebih dahulu, lalu memasukkan nilainya untuk mendapatkan variabel kedua.' },
+            ],
+            memoryTip: 'Misalkan dua barang sebagai variabel, susun dua persamaannya, samakan satu koefisien untuk dieliminasi, lalu substitusikan hasilnya.',
+          }
+        }
+      }
+    }
+  }
+
+  return null
+}
+
+// Coba hitung ekspresi matematika jika soal berupa hitungan angka atau SPLDV (dengan bahasa sederhana sehari-hari!)
 function trySolveMathQuestion(rawQuestion) {
+  const spldvResult = trySolveTwoVariableLinearSystem(rawQuestion)
+  if (spldvResult) return spldvResult
+
+  // Jangan jalankan kalkulator aritmetika tunggal jika soal multi-baris kompleks atau memiliki beberapa kalimat cerita
+  if (String(rawQuestion || '').includes('\n')) return null
+
   const cleaned = rawQuestion
     .toLowerCase()
     .replace(/berapa(kah)?/g, '')
@@ -2433,40 +3649,9 @@ function trySolveMathQuestion(rawQuestion) {
   return null
 }
 
-// Pecah teks input menjadi daftar kalimat soal (mendukung 1 soal maupun banyak soal bernomor)
+// Pecah teks input menjadi daftar soal utuh sesuai aturan ketat EQuest (tidak memecah kalimat/paragraf/tabel/subpertanyaan dalam 1 soal)
 export function parseRawQuestionsText(questionText) {
-  if (!questionText || !questionText.trim()) return []
-  const text = questionText.trim()
-
-  // 1. Cek apakah ada penomoran baris seperti "1. ...", "2. ..." atau "1) ..."
-  const numberedLines = text
-    .split(/\n+/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-
-  if (numberedLines.length > 1) {
-    const cleanedLines = numberedLines
-      .map((line) => line.replace(/^\s*(?:soal\s*)?\d+[\.\)\-:]\s*/i, '').trim())
-      .filter((line) => line.length > 2)
-
-    if (cleanedLines.length > 0) {
-      return cleanedLines
-    }
-  }
-
-  // 2. Cek apakah dipisahkan oleh penomoran inline "1. ... 2. ... 3. ..."
-  const inlineSplit = text
-    .split(/(?:^|\s+)\d+[\.\)]\s+/)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 2)
-
-  if (inlineSplit.length > 1) {
-    return inlineSplit
-  }
-
-  // 3. Jika hanya 1 soal yang diketik pengguna
-  const singleCleaned = text.replace(/^\s*(?:soal\s*)?\d+[\.\)\-:]\s*/i, '').trim()
-  return [singleCleaned]
+  return segmentQuestionsFromText(questionText)
 }
 
 // Buat data pembahasan lengkap untuk 1 soal spesifik yang diketik pengguna
@@ -2584,45 +3769,79 @@ export function evaluateSingleAnswer(userAnswer, correctAnswer, questionText = '
 
   if (!u || u === '(belum diisi)') return false
 
-  // 1. Jika sama persis atau saling memuat
-  if (u === c || (u.length >= 2 && c.includes(u)) || (c.length >= 2 && u.includes(c))) {
+  const uNorm = normalizeIndonesianNumbersInText(u).replace(/,/g, '.')
+  const cNorm = normalizeIndonesianNumbersInText(c).replace(/,/g, '.')
+
+  // 1. Jika sama persis setelah normalisasi angka ribuan/rupiah
+  if (u === c || uNorm === cNorm) {
     return true
   }
 
-  // 2. Jika jawaban berupa angka (misal soal matematika)
-  const uNum = u.match(/-?\d+(?:\.\d+)?/)
-  const cNum = c.match(/^-?\d+(?:\.\d+)?$/)
-  if (cNum && uNum && uNum[0] === cNum[0]) {
+  // 2. Jika kunci jawaban murni berupa satu angka
+  const uNums = (uNorm.match(/-?\d+(?:\.\d+)?/g) || []).map(String)
+  const cPureNum = cNorm.match(/^-?\d+(?:\.\d+)?$/)
+  if (cPureNum) {
+    return uNums.includes(cPureNum[0])
+  }
+
+  // 2b. Jika kunci jawaban memuat nilai hasil perhitungan spesifik (mis. "= 5000", "rp5.000", atau >=2 digit angka hasil)
+  const cSignificantNums = [
+    ...new Set(
+      [
+        ...[...cNorm.matchAll(/=\s*(-?\d+(?:\.\d+)?)/g)].map((m) => m[1]),
+        ...(cNorm.match(/-?\d{2,}(?:\.\d+)?/g) || []),
+      ].filter(Boolean)
+    ),
+  ]
+  if (cSignificantNums.length > 0 && cSignificantNums.length <= 6) {
+    const allNumbersMatched = cSignificantNums.every((targetNum) => uNums.includes(targetNum))
+    if (allNumbersMatched) {
+      return true
+    }
+    // Jika kunci jawaban memiliki target angka yang jelas tetapi angka jawaban pengguna tidak cocok, jangan loloskan hanya karena kata benda sama
+    if (uNums.length > 0) {
+      return false
+    }
+  }
+
+  // 3. Jika saling memuat (untuk jawaban teks/istilah singkat non-numerik)
+  if (
+    cSignificantNums.length === 0 &&
+    ((u.length >= 3 && c.includes(u)) || (c.length >= 3 && u.includes(c)))
+  ) {
     return true
   }
 
-  // 3. Cek kecocokan kata kunci bermakna (minimal 1-2 kata kunci penting cocok)
+  // 4. Cek kecocokan kata kunci bermakna (minimal 1-2 kata kunci penting cocok)
   const stopWords = new Set([
     'yang', 'untuk', 'dalam', 'pada', 'dari', 'dengan', 'adalah', 'merupakan',
     'atau', 'dan', 'di', 'ke', 'sebagai', 'secara', 'suatu', 'sebuah', 'data',
+    'harga', 'nilai', 'hasil', 'satu',
   ])
-  const cWords = c
+  const cWords = cNorm
     .replace(/[^a-z0-9\s]/gi, ' ')
     .split(/\s+/)
     .filter((w) => w.length >= 3 && !stopWords.has(w))
 
-  if (cWords.length > 0) {
-    const matchedWords = cWords.filter((w) => u.includes(w))
+  if (cWords.length > 0 && cSignificantNums.length === 0) {
+    const matchedWords = cWords.filter((w) => uNorm.includes(w))
     const requiredMatches = cWords.length <= 2 ? 1 : Math.min(2, Math.ceil(cWords.length * 0.3))
     if (matchedWords.length >= requiredMatches) {
       return true
     }
   }
 
-  // 4. Jika soal terbuka/deskriptif dan pengguna sudah menuliskan penjelasan yang relevan dengan topik soal
-  const qWords = questionText
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/gi, ' ')
-    .split(/\s+/)
-    .filter((w) => w.length >= 4 && !stopWords.has(w))
-  const touchesTopic = qWords.some((w) => u.includes(w))
-  if (u.split(/\s+/).length >= 4 && (touchesTopic || c.includes('konsep/komponen penting'))) {
-    return true
+  // 5. Jika soal terbuka/deskriptif dan pengguna sudah menuliskan penjelasan yang relevan dengan topik soal
+  if (cSignificantNums.length === 0) {
+    const qWords = questionText
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/gi, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 4 && !stopWords.has(w))
+    const touchesTopic = qWords.some((w) => uNorm.includes(w))
+    if (uNorm.split(/\s+/).length >= 4 && (touchesTopic || c.includes('konsep/komponen penting'))) {
+      return true
+    }
   }
 
   return false
@@ -2638,8 +3857,8 @@ export function applyUserAnswersToQuestions(questions, rawAnswerText = '', perQu
   if (rawAnswerText && rawAnswerText.trim()) {
     const text = rawAnswerText.trim()
     if (cloned.length === 1) {
-      // Jika hanya 1 soal, seluruh teks di bubble adalah jawaban untuk soal nomor 1
-      parsedLines = [text.replace(/^\s*(?:jawaban\s*)?\d*[\.\)\-:]?\s*/i, '').trim()]
+      // Jika hanya 1 soal, seluruh teks di bubble (termasuk multi-baris / subjawaban a, b, c / angka negatif) adalah jawaban soal nomor 1
+      parsedLines = [text.replace(/^\s*(?:jawaban\s*[:\-]?\s*|\d+[\.\)]\s+)/i, '').trim()]
     } else {
       // Jika banyak soal, pecah per baris atau per nomor (1. ..., 2. ...)
       const lines = text
@@ -2677,4 +3896,134 @@ export function applyUserAnswersToQuestions(questions, rawAnswerText = '', perQu
       isCorrect,
     }
   })
+}
+
+// Buka Mystery Blind Box secara otoritatif di backend (MySQL) agar tiket & undian tidak bisa dimanipulasi di frontend
+export async function openBlindBoxOnBackend() {
+  const user = getCurrentUser()
+  const email = user?.email?.trim().toLowerCase()
+  const token = getAuthToken()
+  if (!email || !token) {
+    return { ok: false, error: 'Silakan login terlebih dahulu untuk membuka Blind Box.' }
+  }
+
+  try {
+    const resp = await fetch(`${API_BASE_URL}/api/blind-box/open`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...getAuthHeaders(),
+      },
+    })
+
+    if (resp.status === 401) {
+      logoutUser()
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('equest-auth-expired', { detail: 'expired' }))
+      }
+      return { ok: false, error: 'Sesi login telah berakhir. Silakan login kembali.' }
+    }
+
+    const data = await resp.json().catch(() => ({}))
+    if (!resp.ok || !data?.success) {
+      return {
+        ok: false,
+        error: data?.message || 'Gagal membuka Blind Box. Pastikan tiket kamu mencukupi.',
+      }
+    }
+
+    // Sinkronkan state lokal dari hasil otoritatif MySQL backend
+    const key = getStatsKey(email)
+    const existing = getUserStats(email) || {}
+    const serverStats = data.stats || {}
+
+    existing.tickets = Number(serverStats.tickets ?? existing.tickets ?? 0)
+    existing.xp = Number(serverStats.xp ?? existing.xp ?? 0)
+    existing.xpMonth = Number(serverStats.xpMonth ?? existing.xpMonth ?? 0)
+    existing.openedBoxes = Number(serverStats.openedBoxes ?? existing.openedBoxes ?? 0)
+    if (Array.isArray(serverStats.unlockedFigures)) {
+      existing.unlockedFigures = serverStats.unlockedFigures
+    }
+    if (Array.isArray(serverStats.unlockedThemes)) {
+      existing.unlockedThemes = serverStats.unlockedThemes
+    }
+    if (typeof serverStats.blindBoxBadgeUnlocked === 'boolean') {
+      existing.blindBoxBadgeUnlocked = serverStats.blindBoxBadgeUnlocked
+    }
+    if (Array.isArray(serverStats.rewards)) {
+      existing.rewards = serverStats.rewards
+    }
+    existing.badges = evaluateBadges(existing)
+    writeStorage(key, existing)
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('equest-stats-updated'))
+    }
+
+    return {
+      ok: true,
+      reward: data.reward,
+      stats: existing,
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      error: 'Tidak dapat terhubung ke server Blind Box. Coba lagi beberapa saat.',
+    }
+  }
+}
+
+// Perbarui Etalase Figur (maksimal 3 slot) di profil milik pengguna sendiri pada MySQL
+export async function updateProfileShowcase(slots) {
+  const token = getAuthToken()
+  if (!token) {
+    return { ok: false, error: 'Silakan login terlebih dahulu.' }
+  }
+
+  try {
+    const resp = await fetch(`${API_BASE_URL}/api/profile/showcase`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        ...getAuthHeaders(),
+      },
+      body: JSON.stringify({ slots }),
+    })
+
+    if (resp.status === 401) {
+      logoutUser()
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('equest-auth-expired', { detail: 'expired' }))
+      }
+      return { ok: false, error: 'Sesi login telah berakhir. Silakan login kembali.' }
+    }
+
+    const data = await resp.json().catch(() => ({}))
+    if (!resp.ok || !data?.success) {
+      return {
+        ok: false,
+        error: data?.message || 'Gagal menyimpan Etalase Figur.',
+      }
+    }
+
+    return {
+      ok: true,
+      showcase: Array.isArray(data.showcase) ? data.showcase : [],
+    }
+  } catch (_) {
+    return {
+      ok: false,
+      error: 'Tidak dapat terhubung ke server untuk menyimpan Etalase Figur.',
+    }
+  }
+}
+
+// Terapkan tema tersimpan milik pengguna segera saat aplikasi dimuat agar tidak terjadi kilasan biru saat refresh
+if (typeof document !== 'undefined' && typeof localStorage !== 'undefined') {
+  try {
+    const bootUser = readStorage('equestUser', null)
+    if (bootUser?.email) {
+      applySavedTheme(bootUser.email)
+    }
+  } catch (_) {}
 }
