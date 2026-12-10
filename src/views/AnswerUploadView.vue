@@ -65,14 +65,6 @@ const editableQuestions = computed(() => {
   return taskQuestions.value
 })
 
-const previousCorrectCount = computed(() => {
-  return taskQuestions.value.filter((q) => q.isCorrect).length
-})
-
-const previousWrongCount = computed(() => {
-  return taskQuestions.value.filter((q) => !q.isCorrect).length
-})
-
 onMounted(async () => {
   currentUser.value = getCurrentUser()
   if (currentUser.value?.email) {
@@ -524,14 +516,10 @@ async function handleContinue() {
 
         <div>
           <h1 class="text-xl font-semibold text-[#0A2540] sm:text-2xl">
-            {{ isRetryMode ? 'Perbaiki Jawaban' : 'Upload Jawaban' }}
+            Upload Jawaban
           </h1>
           <p class="mt-1 text-xs text-slate-600 sm:text-sm">
-            {{
-              isRetryMode
-                ? 'Unggah file jawaban revisi kamu agar AI memeriksa ulang soal yang masih salah'
-                : 'Unggah atau ketik jawabanmu jika kamu ingin mendapatkan poin'
-            }}
+            Unggah atau ketik jawabanmu jika kamu ingin mendapatkan poin
           </p>
         </div>
       </section>
@@ -552,41 +540,10 @@ async function handleContinue() {
           <div class="min-w-0 space-y-6">
             <div>
               <h2 class="text-lg font-semibold text-[#0A2540] sm:text-xl">
-                {{
-                  isRetryMode
-                    ? 'Unggah File Jawaban Revisi Kamu'
-                    : 'Unggah atau Ketik Jawaban Kamu'
-                }}
+                Unggah atau Ketik Jawaban Kamu
               </h2>
               <p class="mt-1 text-xs text-slate-500 sm:text-sm">
-                {{
-                  isRetryMode
-                    ? 'Jawaban yang sudah benar tetap dipertahankan. AI hanya menilai ulang soal yang sebelumnya salah.'
-                    : 'Pilih file jawaban dari perangkatmu atau ketik langsung pada kolom di bawah'
-                }}
-              </p>
-            </div>
-
-            <!-- Banner Konteks Mode Perbaikan (Retry) -->
-            <div
-              v-if="isRetryMode"
-              data-testid="retry-context-banner"
-              class="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-950 space-y-1.5"
-            >
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <span class="font-semibold text-amber-900">
-                  Mode Perbaikan Tugas • {{ currentTask?.fileName || currentTask?.name || 'Latihan' }}
-                </span>
-                <span class="rounded-full bg-white px-3 py-0.5 text-[11px] font-semibold text-[#2D6BE4] border border-amber-200">
-                  Sisa kesempatan: {{ evaluationState.remainingAttempts }}x
-                </span>
-              </div>
-              <p class="text-amber-800 leading-relaxed">
-                Hasil sebelumnya: <strong>{{ previousCorrectCount }} Benar</strong> (tetap dipertahankan) &bull;
-                <strong>{{ previousWrongCount }} Salah</strong> (perlu diperbaiki).
-                <span v-if="evaluationState.answerFileName">
-                  File sebelumnya: <strong>{{ evaluationState.answerFileName }}</strong>.
-                </span>
+                Pilih file jawaban dari perangkatmu atau ketik langsung pada kolom di bawah
               </p>
             </div>
 
@@ -597,33 +554,16 @@ async function handleContinue() {
             >
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <p class="text-xs font-semibold uppercase tracking-wider text-[#2D6BE4]">
-                  {{
-                    isRetryMode
-                      ? `Daftar Soal Tugas (${previousWrongCount} Perlu Diperbaiki)`
-                      : `Soal yang Sedang Kamu Kerjakan (${taskQuestions.length} Soal)`
-                  }}
+                  Soal yang Sedang Kamu Kerjakan ({{ taskQuestions.length }} Soal)
                 </p>
                 <span class="max-w-full truncate text-[11px] font-medium text-slate-500">
                   {{ currentTask?.fileName || 'Latihan' }}
                 </span>
               </div>
-              <ul class="max-h-40 overflow-y-auto space-y-2 text-xs font-medium text-[#0A2540] pr-2">
-                <li v-for="(q, idx) in taskQuestions" :key="q.id || idx" class="flex flex-wrap items-start justify-between gap-2 leading-relaxed">
-                  <div class="min-w-0 flex-1">
-                    <span class="font-semibold text-[#2D6BE4]">{{ q.id || idx + 1 }}.</span>
-                    <MathRichText :content="stripLeadingQuestionNumber(q.question)" inline class="ml-1" />
-                  </div>
-                  <span
-                    v-if="isRetryMode"
-                    class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                    :class="
-                      q.isCorrect
-                        ? 'bg-[#E1F7E9] text-[#16A34A]'
-                        : 'bg-[#FEE2E2] text-[#DC2626]'
-                    "
-                  >
-                    {{ q.isCorrect ? '✓ Benar (dipertahankan)' : '✕ Perlu diperbaiki' }}
-                  </span>
+              <ul class="max-h-36 overflow-y-auto space-y-2 text-xs font-medium text-[#0A2540] pr-2">
+                <li v-for="(q, idx) in taskQuestions" :key="q.id || idx" class="leading-relaxed">
+                  <span class="font-semibold text-[#2D6BE4]">{{ idx + 1 }}.</span>
+                  <MathRichText :content="stripLeadingQuestionNumber(q.question)" inline class="ml-1" />
                 </li>
               </ul>
             </div>
@@ -758,23 +698,23 @@ async function handleContinue() {
                 </button>
               </div>
 
-              <!-- Mode 1: Ketik per nomor soal (full-width textarea agar jawaban panjang nyaman dibaca & diedit) -->
-              <div v-if="showPerQuestionBubble && editableQuestions.length > 0" class="max-h-72 overflow-y-auto space-y-3 pr-1">
+              <!-- Mode 1: Ketik per nomor soal (jika > 1 soal dan diaktifkan) -->
+              <div v-if="showPerQuestionBubble && taskQuestions.length > 1" class="max-h-60 overflow-y-auto space-y-2.5 pr-1">
                 <div
                   v-for="(q, idx) in editableQuestions"
                   :key="q.id || idx"
-                  class="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2"
+                  class="rounded-xl border border-slate-200 bg-white p-3 space-y-1.5"
                 >
                   <p class="text-xs font-semibold text-[#0A2540] whitespace-pre-line leading-relaxed">
                     {{ q.id || idx + 1 }}. {{ stripLeadingQuestionNumber(q.question) }}
                   </p>
-                  <textarea
+                  <input
                     v-model="perQuestionInputs[q.id]"
-                    rows="2"
+                    type="text"
                     :disabled="isCheckingAi"
-                    :placeholder="`Ketik jawaban ${isRetryMode ? 'revisi ' : ''}untuk soal nomor ${q.id || idx + 1}...`"
-                    class="w-full rounded-xl border border-slate-300 bg-[#F8FBFF] px-3.5 py-2.5 text-sm text-[#0f2852] outline-none transition focus:border-[#2D6BE4] focus:bg-white disabled:opacity-60"
-                  ></textarea>
+                    :placeholder="`Ketik jawaban untuk soal nomor ${q.id || idx + 1}...`"
+                    class="w-full rounded-xl border border-slate-300 bg-[#F8FBFF] px-3.5 py-2 text-xs text-[#0f2852] outline-none transition focus:border-[#2D6BE4] focus:bg-white disabled:opacity-60"
+                  />
                 </div>
               </div>
 
@@ -782,14 +722,12 @@ async function handleContinue() {
               <div v-else>
                 <textarea
                   v-model="answerText"
-                  rows="4"
+                  rows="3"
                   :disabled="isCheckingAi"
                   :placeholder="
-                    isRetryMode
-                      ? 'Opsional: ketik jawaban revisi untuk soal yang masih salah di sini (pisahkan dengan nomor soal), atau cukup unggah file revisi di atas...'
-                      : taskQuestions.length === 1
-                        ? `Ketik jawabanmu untuk soal: &quot;${stripLeadingQuestionNumber(taskQuestions[0]?.question || '').replace(/\s+/g, ' ').slice(0, 80)}${stripLeadingQuestionNumber(taskQuestions[0]?.question || '').length > 80 ? '...' : ''}&quot;...`
-                        : 'Ketik atau tempel jawabanmu di sini (jika lebih dari 1 soal, pisahkan dengan baris baru atau nomor 1. 2. dst)...'
+                    taskQuestions.length === 1
+                      ? `Ketik jawabanmu untuk soal: &quot;${stripLeadingQuestionNumber(taskQuestions[0]?.question || '').replace(/\s+/g, ' ').slice(0, 80)}${stripLeadingQuestionNumber(taskQuestions[0]?.question || '').length > 80 ? '...' : ''}&quot;...`
+                      : 'Ketik atau tempel jawabanmu di sini (jika lebih dari 1 soal, pisahkan dengan baris baru atau nomor 1. 2. dst)...'
                   "
                   class="w-full rounded-2xl border border-slate-300 bg-white p-4 text-sm text-[#0f2852] shadow-2xs outline-none transition focus:border-[#2D6BE4] placeholder:text-slate-400 disabled:opacity-60"
                 ></textarea>
@@ -852,7 +790,7 @@ async function handleContinue() {
                       <span class="ai-dot">.</span><span class="ai-dot">.</span><span class="ai-dot">.</span>
                     </span>
                   </span>
-                  <span v-else>{{ isRetryMode ? 'Periksa Ulang Jawaban (AI)' : 'Periksa Jawaban (AI)' }}</span>
+                  <span v-else>Periksa Jawaban (AI)</span>
                 </button>
               </div>
             </div>
