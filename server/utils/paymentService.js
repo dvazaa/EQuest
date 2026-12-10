@@ -92,11 +92,23 @@ function toWitaMysqlDatetime(date = new Date()) {
   )}:${pad(wita.getUTCMinutes())}:${pad(wita.getUTCSeconds())}`
 }
 
+function sanitizeEnvSecret(raw) {
+  let val = String(raw || '').trim()
+  if (
+    val.length >= 2 &&
+    ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))
+  ) {
+    val = val.slice(1, -1).trim()
+  }
+  return val
+}
+
 export function getMidtransConfig() {
-  const serverKey = (process.env.MIDTRANS_SERVER_KEY || '').trim()
-  const clientKey = (process.env.MIDTRANS_CLIENT_KEY || '').trim()
+  const serverKey = sanitizeEnvSecret(process.env.MIDTRANS_SERVER_KEY)
+  const clientKey = sanitizeEnvSecret(process.env.MIDTRANS_CLIENT_KEY)
+  const signatureSecretKey = sanitizeEnvSecret(process.env.MIDTRANS_SIGNATURE_SECRET_KEY)
   // Pertahankan Midtrans Sandbox (MIDTRANS_IS_PRODUCTION=false) sesuai ketentuan proyek perkuliahan
-  const isProduction = process.env.MIDTRANS_IS_PRODUCTION === 'true'
+  const isProduction = String(process.env.MIDTRANS_IS_PRODUCTION || '').trim().toLowerCase() === 'true'
   const hasValidKeys = Boolean(
     serverKey &&
       clientKey &&
@@ -107,6 +119,7 @@ export function getMidtransConfig() {
   return {
     serverKey,
     clientKey,
+    signatureSecretKey,
     isProduction,
     hasValidKeys,
     snapApiUrl: isProduction
@@ -177,23 +190,34 @@ export function verifyMidtransWebhookSignature({
   grossAmount,
   signatureKey,
   serverKey,
+  signatureSecretKey = '',
 }) {
-  if (!orderId || !statusCode || !grossAmount || !signatureKey || !serverKey) {
+  const candidateKeys = Array.from(
+    new Set([sanitizeEnvSecret(signatureSecretKey), sanitizeEnvSecret(serverKey)].filter(Boolean))
+  )
+  if (!orderId || !statusCode || !grossAmount || !signatureKey || candidateKeys.length === 0) {
     return false
   }
-  const expectedHex = computeMidtransSignature(orderId, statusCode, grossAmount, serverKey)
   const receivedHex = String(signatureKey).trim().toLowerCase()
-  if (expectedHex.length !== receivedHex.length) {
-    return false
+  for (const key of candidateKeys) {
+    const expectedHex = computeMidtransSignature(orderId, statusCode, grossAmount, key)
+    if (expectedHex.length !== receivedHex.length) {
+      continue
+    }
+    try {
+      if (
+        crypto.timingSafeEqual(
+          Buffer.from(expectedHex, 'utf-8'),
+          Buffer.from(receivedHex, 'utf-8')
+        )
+      ) {
+        return true
+      }
+    } catch (_) {
+      continue
+    }
   }
-  try {
-    return crypto.timingSafeEqual(
-      Buffer.from(expectedHex, 'utf-8'),
-      Buffer.from(receivedHex, 'utf-8')
-    )
-  } catch (_) {
-    return false
-  }
+  return false
 }
 
 export function classifyMidtransStatus(midtransPayload = {}) {

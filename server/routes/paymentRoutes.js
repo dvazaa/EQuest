@@ -460,13 +460,81 @@ async function handleMidtransWebhookNotification(req, res) {
       grossAmount: grossAmountRaw,
       signatureKey,
       serverKey: midtransCfg.serverKey,
+      signatureSecretKey: midtransCfg.signatureSecretKey,
     })
 
     if (!isAuthentic) {
+      // Fallback verifikasi resmi server-to-server ke Midtrans Core Status API
+      // KHUSUS untuk order nyata yang terdaftar di MySQL (bukan test notification / order asing).
+      // Payload webhook TIDAK dipercaya — keputusan hanya diambil dari respons langsung Midtrans API.
+      if (!isMidtransTestNotificationOrderId(orderId)) {
+        const existingTx = await getTransactionByOrderId(orderId)
+        if (existingTx && existingTx.provider !== 'dev_simulator') {
+          const coreCheck = await queryMidtransTransactionStatus(orderId)
+          const coreData = coreCheck?.data || {}
+          const coreOrderMatches =
+            coreCheck?.ok &&
+            String(coreData.status_code || '') !== '404' &&
+            String(coreData.order_id || '') === orderId
+          const coreGross = Math.round(Number(coreData.gross_amount))
+          const coreAmountMatches = Number.isFinite(coreGross) && coreGross === existingTx.grossAmount
+
+          if (coreOrderMatches && coreAmountMatches) {
+            const coreVerdict = classifyMidtransStatus(coreData)
+            logWebhook('warn', 'VERIFIED_VIA_STATUS_API_FALLBACK', {
+              httpStatus: 200,
+              hasSignatureSecretKey: Boolean(midtransCfg.signatureSecretKey),
+              coreTransactionStatus: coreData.transaction_status || null,
+              note: 'Signature webhook tidak cocok dengan MIDTRANS_SERVER_KEY; transaksi diverifikasi langsung via Midtrans Core Status API.',
+            })
+
+            if (coreVerdict.shouldFulfill) {
+              const fulfilled = await fulfillVerifiedTransaction(orderId, {
+                source: 'midtrans_webhook_status_api_verified',
+                rawStatus: coreData.transaction_status,
+                fraudStatus: coreData.fraud_status,
+                paymentType: coreData.payment_type,
+                midtransTransactionId: coreData.transaction_id,
+                statusCode: coreData.status_code,
+              })
+              return res.status(200).json({
+                received: true,
+                success: true,
+                orderId,
+                paymentState: 'paid',
+                alreadyFulfilled: Boolean(fulfilled.alreadyFulfilled),
+                verifiedVia: 'midtrans_status_api',
+              })
+            }
+
+            await updateTransactionNonFulfilledStatus(orderId, {
+              normalizedStatus: coreVerdict.normalizedStatus,
+              fraudStatus: coreData.fraud_status || null,
+              paymentType: coreData.payment_type || null,
+              midtransTransactionId: coreData.transaction_id || null,
+              statusCode: coreData.status_code || null,
+              source: 'midtrans_webhook_status_api_verified',
+              reason: coreVerdict.reason,
+            })
+
+            return res.status(200).json({
+              received: true,
+              success: true,
+              orderId,
+              paymentState: coreVerdict.paymentState,
+              transactionStatus: coreVerdict.normalizedStatus,
+              alreadyFulfilled: false,
+              verifiedVia: 'midtrans_status_api',
+            })
+          }
+        }
+      }
+
       logWebhook('warn', 'REJECTED', {
         httpStatus: 401,
         code: 'INVALID_MIDTRANS_SIGNATURE',
         isProductionMode: midtransCfg.isProduction,
+        hasSignatureSecretKey: Boolean(midtransCfg.signatureSecretKey),
       })
       return res.status(401).json({
         received: false,
